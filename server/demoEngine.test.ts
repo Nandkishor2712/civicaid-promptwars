@@ -121,6 +121,25 @@ test('domainTrust, callScript, readingLevel simple, and targetLanguage behave sa
   );
 });
 
+test('custom input keyword detection sets emergency/medical flags and attachment summary', () => {
+  const customMed = buildDemoAnalysis({
+    inputText: 'Sudden chest pain and taking new prescription mg dose',
+    attachments: [
+      {
+        id: 'att-1',
+        name: 'med-list.txt',
+        mimeType: 'text/plain',
+        size: 2048,
+        kind: 'document',
+        textContent: 'Aspirin 81mg',
+      },
+    ],
+  });
+  assert.equal(customMed.safety.isEmergency, true);
+  assert.equal(customMed.safety.isMedical, true);
+  assert.ok(customMed.facts.some((f) => f.id === 'fact-attachments'));
+});
+
 test('analyzeRequestSchema rejects oversized attachment or invalid kind', () => {
   const bad = analyzeRequestSchema.safeParse({
     inputText: 'hello',

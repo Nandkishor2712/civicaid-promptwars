@@ -21,6 +21,51 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+async function compressImageIfLarge(
+  file: File,
+  dataUrl: string,
+): Promise<{ base64: string; mimeType: string; size: number }> {
+  const commaIndex = dataUrl.indexOf(',');
+  const rawBase64 = commaIndex >= 0 ? dataUrl.slice(commaIndex + 1) : dataUrl;
+  const isRaster =
+    file.type === 'image/jpeg' ||
+    file.type === 'image/png' ||
+    file.type === 'image/webp';
+
+  if (!isRaster || file.size <= 900 * 1024 || typeof Image === 'undefined') {
+    return { base64: rawBase64, mimeType: file.type, size: file.size };
+  }
+
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Image decode failed'));
+      el.src = dataUrl;
+    });
+    const maxDim = 1600;
+    const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(img.width * scale));
+    canvas.height = Math.max(1, Math.round(img.height * scale));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      return { base64: rawBase64, mimeType: file.type, size: file.size };
+    }
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const outUrl = canvas.toDataURL('image/jpeg', 0.84);
+    const outComma = outUrl.indexOf(',');
+    const outBase64 = outComma >= 0 ? outUrl.slice(outComma + 1) : outUrl;
+    return {
+      base64: outBase64,
+      mimeType: 'image/jpeg',
+      size: Math.round((outBase64.length * 3) / 4),
+    };
+  } catch {
+    return { base64: rawBase64, mimeType: file.type, size: file.size };
+  }
+}
+
 export async function fileToAttachment(file: File): Promise<AttachmentInput> {
   const maxBytes = 10 * 1024 * 1024;
   if (file.size > maxBytes) {
@@ -55,6 +100,18 @@ export async function fileToAttachment(file: File): Promise<AttachmentInput> {
     reader.readAsDataURL(file);
   });
 
+  if (isImage) {
+    const optimized = await compressImageIfLarge(file, dataUrl);
+    return {
+      id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      name: file.name,
+      mimeType: optimized.mimeType,
+      size: optimized.size,
+      kind: 'image',
+      dataBase64: optimized.base64,
+    };
+  }
+
   const commaIndex = dataUrl.indexOf(',');
   const base64 = commaIndex >= 0 ? dataUrl.slice(commaIndex + 1) : dataUrl;
 
@@ -63,7 +120,7 @@ export async function fileToAttachment(file: File): Promise<AttachmentInput> {
     name: file.name,
     mimeType: mime,
     size: file.size,
-    kind: isImage ? 'image' : isAudio ? 'audio' : 'document',
+    kind: isAudio ? 'audio' : 'document',
     dataBase64: base64,
   };
 }

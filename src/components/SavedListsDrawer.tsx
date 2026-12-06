@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { BookmarkCheck, Trash2, X, ArrowUpRight } from 'lucide-react';
 import type { SavedChecklistRecord } from '../../shared/types';
 import { formatCheckedTime } from '../utils/fileHelpers';
@@ -15,6 +16,15 @@ export function SavedListsDrawer({
   onLoadRecord: (record: SavedChecklistRecord) => void;
   onDeleteRecord: (id: string) => void;
 }) {
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   return (

@@ -16,7 +16,6 @@
   },
   "dependencies": {
     "@google/genai": "^3.5.0",
-    "@netlify/functions": "^6.1.2",
     "dotenv": "^16.4.7",
     "express": "^5.1.0",
     "lucide-react": "^0.475.0",

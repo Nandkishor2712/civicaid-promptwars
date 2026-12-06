@@ -13,22 +13,9 @@ export const GEMINI_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 export const GEMINI_FAST_LITE_MODEL = 'gemini-3.1-flash-lite';
 export const GEMINI_TTS_MODEL = 'gemini-3.8-flash-tts';
 
-export function getRuntimeEnv(name: string): string | undefined {
-  const netlifyGlobal = (
-    globalThis as {
-      Netlify?: { env?: { get(key: string): string | undefined } };
-    }
-  ).Netlify;
-  const netlifyVal = netlifyGlobal?.env?.get(name);
-  if (netlifyVal && netlifyVal.trim().length > 0) {
-    return netlifyVal.trim();
-  }
-  const nodeVal = process.env[name];
-  return nodeVal && nodeVal.trim().length > 0 ? nodeVal.trim() : undefined;
-}
-
 export function getGeminiApiKey(): string | undefined {
-  return getRuntimeEnv('GEMINI_API_KEY') || getRuntimeEnv('GOOGLE_API_KEY');
+  const key = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
+  return key && key.trim().length > 0 ? key.trim() : undefined;
 }
 
 const LANGUAGE_MAP: Record<TargetLanguage, string> = {
@@ -407,6 +394,42 @@ const FAST_REQUEST_OPTIONS = {
   retry_codes: [] as string[],
 };
 
+const clientCache = new Map<string, GoogleGenAI>();
+
+function getGenAIClient(apiKey: string): GoogleGenAI {
+  const existing = clientCache.get(apiKey);
+  if (existing) return existing;
+  if (clientCache.size >= 4) {
+    clientCache.clear();
+  }
+  const client = new GoogleGenAI({ apiKey, apiVersion: 'v1beta' });
+  clientCache.set(apiKey, client);
+  return client;
+}
+
+function buildInteractionParams(
+  attempt: InteractionAttempt,
+  inputBlocks: InteractionContentBlock[],
+) {
+  return {
+    model: attempt.model,
+    system_instruction: attempt.useSchema
+      ? SYSTEM_INSTRUCTION
+      : JSON_FALLBACK_INSTRUCTION,
+    input: inputBlocks,
+    ...(attempt.useTools ? { tools: [{ type: 'google_search' as const }] } : {}),
+    ...(attempt.useSchema
+      ? {
+          response_format: {
+            type: 'text' as const,
+            mime_type: 'application/json' as const,
+            schema: geminiResponseJsonSchema as Record<string, unknown>,
+          },
+        }
+      : {}),
+  };
+}
+
 export async function analyzeWithGemini(
   req: AnalyzeRequest,
 ): Promise<CivicAidAnalysis> {
@@ -415,7 +438,7 @@ export async function analyzeWithGemini(
     throw new Error('GEMINI_API_KEY is not configured on the server.');
   }
 
-  const ai = new GoogleGenAI({ apiKey, apiVersion: 'v1beta' });
+  const ai = getGenAIClient(apiKey);
   const now = new Date().toISOString();
   const inputBlocks = buildInputBlocks(req, now);
   let lastError = 'Gemini request failed.';
@@ -424,21 +447,8 @@ export async function analyzeWithGemini(
     try {
       const interaction = await ai.interactions.create(
         {
-          model: attempt.model,
-          system_instruction: attempt.useSchema
-            ? SYSTEM_INSTRUCTION
-            : JSON_FALLBACK_INSTRUCTION,
-          input: inputBlocks,
-          ...(attempt.useTools ? { tools: [{ type: 'google_search' }] } : {}),
-          ...(attempt.useSchema
-            ? {
-                response_format: {
-                  type: 'text',
-                  mime_type: 'application/json',
-                  schema: geminiResponseJsonSchema as Record<string, unknown>,
-                },
-              }
-            : {}),
+          ...buildInteractionParams(attempt, inputBlocks),
+          stream: false,
         },
         FAST_REQUEST_OPTIONS as Record<string, unknown>,
       );
@@ -475,7 +485,7 @@ export async function analyzeWithGeminiStream(
     throw new Error('GEMINI_API_KEY is not configured on the server.');
   }
 
-  const ai = new GoogleGenAI({ apiKey, apiVersion: 'v1beta' });
+  const ai = getGenAIClient(apiKey);
   const now = new Date().toISOString();
   const inputBlocks = buildInputBlocks(req, now);
 
@@ -499,21 +509,7 @@ export async function analyzeWithGeminiStream(
     try {
       const stream = await ai.interactions.create(
         {
-          model: attempt.model,
-          system_instruction: attempt.useSchema
-            ? SYSTEM_INSTRUCTION
-            : JSON_FALLBACK_INSTRUCTION,
-          input: inputBlocks,
-          ...(attempt.useTools ? { tools: [{ type: 'google_search' }] } : {}),
-          ...(attempt.useSchema
-            ? {
-                response_format: {
-                  type: 'text',
-                  mime_type: 'application/json',
-                  schema: geminiResponseJsonSchema as Record<string, unknown>,
-                },
-              }
-            : {}),
+          ...buildInteractionParams(attempt, inputBlocks),
           stream: true,
         },
         FAST_REQUEST_OPTIONS as Record<string, unknown>,
@@ -612,10 +608,7 @@ export async function synthesizeSpeechWithGemini(
     throw new Error('GEMINI_API_KEY is not configured.');
   }
 
-  const ai = new GoogleGenAI({
-    apiKey,
-    apiVersion: 'v1beta',
-  });
+  const ai = getGenAIClient(apiKey);
 
   const cleanText = text.trim().slice(0, 3500);
   const interaction = await ai.interactions.create({

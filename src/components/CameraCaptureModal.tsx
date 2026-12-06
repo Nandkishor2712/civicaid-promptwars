@@ -65,6 +65,14 @@ export function CameraCaptureModal({
   useEffect(() => {
     if (open) {
       void startCamera();
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === 'Escape') onClose();
+      };
+      window.addEventListener('keydown', onKey);
+      return () => {
+        window.removeEventListener('keydown', onKey);
+        stopCamera();
+      };
     } else {
       stopCamera();
       setPreviewDataUrl(null);

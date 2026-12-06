@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { AddressInfo } from 'node:net';
-import { app } from './index.js';
+import { app, resetRateLimitsForTest } from './index.js';
 
 async function withServer(fn: (baseUrl: string) => Promise<void>) {
   const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
@@ -15,20 +15,40 @@ async function withServer(fn: (baseUrl: string) => Promise<void>) {
   }
 }
 
-test('API health, analyze, stream, and tts endpoints respond cleanly', async () => {
+test('API health, security headers, analyze, stream, and tts endpoints respond cleanly', async () => {
   await withServer(async (baseUrl) => {
     const healthRes = await fetch(`${baseUrl}/api/health`);
     assert.equal(healthRes.status, 200);
-    const health = (await healthRes.json()) as { status: string; mode: string };
+    assert.equal(healthRes.headers.get('X-Frame-Options'), 'DENY');
+    assert.equal(healthRes.headers.get('X-Content-Type-Options'), 'nosniff');
+    assert.equal(
+      healthRes.headers.get('Referrer-Policy'),
+      'strict-origin-when-cross-origin',
+    );
+    const health = (await healthRes.json()) as { status: string };
     assert.equal(health.status, 'ok');
 
-    // Empty payload returns 400
-    const badRes = await fetch(`${baseUrl}/api/analyze`, {
+    // Empty payloads return 400
+    const badAnalyze = await fetch(`${baseUrl}/api/analyze`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ inputText: '   ', attachments: [] }),
     });
-    assert.equal(badRes.status, 400);
+    assert.equal(badAnalyze.status, 400);
+
+    const badStream = await fetch(`${baseUrl}/api/analyze/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ inputText: '', attachments: [] }),
+    });
+    assert.equal(badStream.status, 400);
+
+    const badTts = await fetch(`${baseUrl}/api/tts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: '' }),
+    });
+    assert.equal(badTts.status, 400);
 
     // SSE stream returns progress events + final result event
     const streamRes = await fetch(`${baseUrl}/api/analyze/stream`, {
@@ -59,4 +79,25 @@ test('API health, analyze, stream, and tts endpoints respond cleanly', async () 
     const ttsJson = (await ttsRes.json()) as { mode: string };
     assert.equal(ttsJson.mode, 'browser_fallback');
   });
+});
+
+test('API rate limiter returns 429 after burst limit', async () => {
+  resetRateLimitsForTest();
+  await withServer(async (baseUrl) => {
+    let lastStatus = 200;
+    for (let i = 0; i < 42; i += 1) {
+      const res = await fetch(`${baseUrl}/api/tts`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-test-rate-limit': '1',
+        },
+        body: JSON.stringify({ text: 'test', preferredMode: 'demo' }),
+      });
+      lastStatus = res.status;
+      if (lastStatus === 429) break;
+    }
+    assert.equal(lastStatus, 429);
+  });
+  resetRateLimitsForTest();
 });

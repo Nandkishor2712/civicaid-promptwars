@@ -21,7 +21,9 @@ const ttsRequestSchema = z.object({
   preferredMode: z.enum(['auto', 'demo']).optional(),
 });
 
-function hasUsableInput(input: z.infer<typeof analyzeRequestSchema>): boolean {
+type AnalyzePayload = z.infer<typeof analyzeRequestSchema>;
+
+function hasUsableInput(input: AnalyzePayload): boolean {
   const hasText = input.inputText.trim().length > 0;
   const hasAttachments = input.attachments.length > 0;
   const hasEdits = (input.editedFacts?.length ?? 0) > 0;
@@ -31,8 +33,33 @@ function hasUsableInput(input: z.infer<typeof analyzeRequestSchema>): boolean {
   return hasText || hasAttachments || hasEdits || hasFollowUps;
 }
 
-export function buildHealthPayload(hasKeyOverride?: boolean): HealthResponse {
-  const hasKey = hasKeyOverride ?? Boolean(getGeminiApiKey());
+function validateAnalyzeBody(
+  rawBody: unknown,
+): { ok: true; data: AnalyzePayload } | { ok: false; errorBody: unknown } {
+  const parsed = analyzeRequestSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      errorBody: {
+        error: 'Invalid request payload.',
+        details: parsed.error.issues.map((i) => i.message),
+      },
+    };
+  }
+  if (!hasUsableInput(parsed.data)) {
+    return {
+      ok: false,
+      errorBody: {
+        error:
+          'Please describe your situation, record a voice note, or attach a file before analyzing.',
+      },
+    };
+  }
+  return { ok: true, data: parsed.data };
+}
+
+export function buildHealthPayload(): HealthResponse {
+  const hasKey = Boolean(getGeminiApiKey());
   return {
     status: 'ok',
     geminiConfigured: hasKey,
@@ -45,32 +72,14 @@ export function buildHealthPayload(hasKeyOverride?: boolean): HealthResponse {
 
 export async function handleAnalyzePayload(
   rawBody: unknown,
-  hasKeyOverride?: boolean,
 ): Promise<{ status: number; body: unknown }> {
-  const parsed = analyzeRequestSchema.safeParse(rawBody);
-  if (!parsed.success) {
-    return {
-      status: 400,
-      body: {
-        error: 'Invalid request payload.',
-        details: parsed.error.issues.map((i) => i.message),
-      },
-    };
+  const validated = validateAnalyzeBody(rawBody);
+  if (!validated.ok) {
+    return { status: 400, body: validated.errorBody };
   }
 
-  const input = parsed.data;
-  if (!hasUsableInput(input)) {
-    return {
-      status: 400,
-      body: {
-        error:
-          'Please describe your situation, record a voice note, or attach a file before analyzing.',
-      },
-    };
-  }
-
-  const hasKey = hasKeyOverride ?? Boolean(getGeminiApiKey());
-  const useDemo = input.preferredMode === 'demo' || !hasKey;
+  const input = validated.data;
+  const useDemo = input.preferredMode === 'demo' || !getGeminiApiKey();
   if (useDemo) {
     return { status: 200, body: buildDemoAnalysis(input) };
   }
@@ -95,34 +104,16 @@ export async function handleAnalyzePayload(
 
 export function createAnalyzeSseStream(
   rawBody: unknown,
-  hasKeyOverride?: boolean,
 ):
   | { status: 400; errorBody: unknown }
   | { status: 200; stream: ReadableStream<Uint8Array> } {
-  const parsed = analyzeRequestSchema.safeParse(rawBody);
-  if (!parsed.success) {
-    return {
-      status: 400,
-      errorBody: {
-        error: 'Invalid request payload.',
-        details: parsed.error.issues.map((i) => i.message),
-      },
-    };
+  const validated = validateAnalyzeBody(rawBody);
+  if (!validated.ok) {
+    return { status: 400, errorBody: validated.errorBody };
   }
 
-  const input = parsed.data;
-  if (!hasUsableInput(input)) {
-    return {
-      status: 400,
-      errorBody: {
-        error:
-          'Please describe your situation, record a voice note, or attach a file before analyzing.',
-      },
-    };
-  }
-
-  const hasKey = hasKeyOverride ?? Boolean(getGeminiApiKey());
-  const useDemo = input.preferredMode === 'demo' || !hasKey;
+  const input = validated.data;
+  const useDemo = input.preferredMode === 'demo' || !getGeminiApiKey();
   const encoder = new TextEncoder();
 
   const stream = new ReadableStream<Uint8Array>({
@@ -152,8 +143,7 @@ export function createAnalyzeSseStream(
             stepIndex: 2,
             message: 'Ordering actions by urgency and building checklist...',
           });
-          const demoResult = buildDemoAnalysis(input);
-          sendEvent('result', demoResult);
+          sendEvent('result', buildDemoAnalysis(input));
         } else {
           const result = await analyzeWithGeminiStream(input, (ev) => {
             sendEvent('progress', ev);
@@ -182,15 +172,13 @@ export function createAnalyzeSseStream(
 
 export async function handleTtsPayload(
   rawBody: unknown,
-  hasKeyOverride?: boolean,
 ): Promise<{ status: number; body: unknown }> {
   const parsed = ttsRequestSchema.safeParse(rawBody);
   if (!parsed.success) {
     return { status: 400, body: { error: 'Invalid TTS text payload.' } };
   }
 
-  const hasKey = hasKeyOverride ?? Boolean(getGeminiApiKey());
-  const useDemo = parsed.data.preferredMode === 'demo' || !hasKey;
+  const useDemo = parsed.data.preferredMode === 'demo' || !getGeminiApiKey();
   if (useDemo) {
     return { status: 200, body: { mode: 'browser_fallback' } };
   }

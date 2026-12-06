@@ -86,8 +86,16 @@ export function VoiceRecorderModal({
       setSeconds(0);
       setStatus('idle');
       setErrorMsg('');
+      return () => {
+        cleanupMedia();
+      };
     }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
     return () => {
+      window.removeEventListener('keydown', onKey);
       cleanupMedia();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps

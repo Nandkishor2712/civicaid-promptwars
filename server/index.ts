@@ -30,17 +30,34 @@ const rateWindowMs = 60_000;
 const rateMaxRequests = 40;
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
 
+function pruneRateBuckets(now: number) {
+  if (rateBuckets.size < 500) return;
+  for (const [key, val] of rateBuckets) {
+    if (now > val.resetAt) {
+      rateBuckets.delete(key);
+    }
+  }
+  if (rateBuckets.size >= 1000) {
+    rateBuckets.clear();
+  }
+}
+
+export function resetRateLimitsForTest() {
+  rateBuckets.clear();
+}
+
 function rateLimitApi(
   req: express.Request,
   res: express.Response,
   next: express.NextFunction,
 ) {
-  if (process.env.NODE_ENV === 'test') {
+  if (process.env.NODE_ENV === 'test' && req.headers['x-test-rate-limit'] !== '1') {
     next();
     return;
   }
   const ip = req.ip || req.socket.remoteAddress || 'unknown';
   const now = Date.now();
+  pruneRateBuckets(now);
   const entry = rateBuckets.get(ip);
   if (!entry || now > entry.resetAt) {
     rateBuckets.set(ip, { count: 1, resetAt: now + rateWindowMs });
@@ -106,12 +123,20 @@ const distDir = distCandidates.find((dir) =>
   fs.existsSync(path.join(dir, 'index.html')),
 );
 if (distDir) {
-  app.use(express.static(distDir));
+  app.use(
+    '/assets',
+    express.static(path.join(distDir, 'assets'), {
+      maxAge: '1y',
+      immutable: true,
+    }),
+  );
+  app.use(express.static(distDir, { maxAge: 0 }));
   app.get('/{*splat}', (req, res, next) => {
     if (req.path.startsWith('/api/')) {
       next();
       return;
     }
+    res.setHeader('Cache-Control', 'no-cache');
     res.sendFile(path.join(distDir, 'index.html'));
   });
 }

@@ -1,25 +1,16 @@
-import { useEffect, useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   AlertOctagon,
-  Bookmark,
   Check,
-  CheckSquare,
   Copy,
-  Download,
-  Edit3,
   ExternalLink,
-  HelpCircle,
-  ListChecks,
   PhoneCall,
   Plus,
   Printer,
-  RefreshCw,
   RotateCcw,
   Search,
   ShieldAlert,
-  Square,
   Stethoscope,
-  Trash2,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -36,9 +27,13 @@ import {
   ResourceVerificationBadge,
   UrgencyBadge,
 } from './ProvenanceBadge';
+import { FactEditorSection } from './FactEditorSection';
+import { ChecklistSection } from './ChecklistSection';
 import { formatCheckedTime } from '../utils/fileHelpers';
 
 type ActionFilter = 'all' | 'urgent_only' | 'low_effort';
+
+const EFFORT_RANK = { low: 0, medium: 1, high: 2 } as const;
 
 export function AnalysisResultView({
   analysis,
@@ -70,111 +65,36 @@ export function AnalysisResultView({
   onRequestPrintBrief: () => void;
   onStartOver: () => void;
 }) {
-  const [facts, setFacts] = useState<CivicFact[]>(analysis.facts);
-  const [factsDirty, setFactsDirty] = useState(false);
-  const [editingFactId, setEditingFactId] = useState<string | null>(null);
-  const [editLabel, setEditLabel] = useState('');
-  const [editValue, setEditValue] = useState('');
-
-  const [addingFact, setAddingFact] = useState(false);
-  const [newFactLabel, setNewFactLabel] = useState('');
-  const [newFactValue, setNewFactValue] = useState('');
-
-  const [answers, setAnswers] = useState<Record<string, string>>({});
   const [actionFilter, setActionFilter] = useState<ActionFilter>('all');
-  const [customChecklistText, setCustomChecklistText] = useState('');
-  const [savedNotice, setSavedNotice] = useState(false);
   const [copiedQuestions, setCopiedQuestions] = useState(false);
 
-  useEffect(() => {
-    setFacts(analysis.facts);
-    setFactsDirty(false);
-    setEditingFactId(null);
-    setAddingFact(false);
-    setAnswers({});
-  }, [analysis]);
+  const filteredActions = useMemo(() => {
+    if (actionFilter === 'urgent_only') {
+      return analysis.actions.filter(
+        (a) => a.urgency === 'immediate' || a.urgency === 'urgent',
+      );
+    }
+    if (actionFilter === 'low_effort') {
+      return [...analysis.actions].sort(
+        (a, b) => EFFORT_RANK[a.effort] - EFFORT_RANK[b.effort],
+      );
+    }
+    return analysis.actions;
+  }, [analysis.actions, actionFilter]);
 
-  const startEditFact = (fact: CivicFact) => {
-    setEditingFactId(fact.id);
-    setEditLabel(fact.label);
-    setEditValue(fact.value);
-  };
-
-  const saveEditFact = () => {
-    if (!editingFactId || !editLabel.trim() || !editValue.trim()) return;
-    setFacts((prev) =>
-      prev.map((f) =>
-        f.id === editingFactId
-          ? {
-              ...f,
-              label: editLabel.trim(),
-              value: editValue.trim(),
-              provenance: 'user_provided',
-              userEdited: true,
-              checkedAt: new Date().toISOString(),
-            }
-          : f,
-      ),
-    );
-    setEditingFactId(null);
-    setFactsDirty(true);
-  };
-
-  const deleteFact = (id: string) => {
-    setFacts((prev) => prev.filter((f) => f.id !== id));
-    setFactsDirty(true);
-  };
-
-  const handleAddFact = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newFactLabel.trim() || !newFactValue.trim()) return;
-    const item: CivicFact = {
-      id: `user-fact-${Date.now()}`,
-      label: newFactLabel.trim(),
-      value: newFactValue.trim(),
-      provenance: 'user_provided',
-      userEdited: true,
-      checkedAt: new Date().toISOString(),
-    };
-    setFacts((prev) => [...prev, item]);
-    setNewFactLabel('');
-    setNewFactValue('');
-    setAddingFact(false);
-    setFactsDirty(true);
-  };
-
-  const buildFollowUpPayload = (): FollowUpAnswer[] =>
-    analysis.followUpQuestions
-      .map((q) => ({
-        questionId: q.id,
-        question: q.question,
-        answer: (answers[q.id] ?? '').trim(),
-      }))
-      .filter((a) => a.answer.length > 0);
-
-  const hasPendingFollowUps = Object.values(answers).some(
-    (v) => v.trim().length > 0,
-  );
-
-  const toggleChecklistItem = (id: string) => {
-    onUpdateChecklist(
-      analysis.checklist.map((c) =>
-        c.id === id ? { ...c, completed: !c.completed } : c,
-      ),
-    );
-  };
-
-  const deleteChecklistItem = (id: string) => {
-    onUpdateChecklist(analysis.checklist.filter((c) => c.id !== id));
-  };
-
-  const addChecklistItem = (text: string, urgency: ChecklistItem['urgency'] = 'soon') => {
+  const addChecklistItem = (
+    text: string,
+    urgency: ChecklistItem['urgency'] = 'soon',
+  ) => {
     const trimmed = text.trim();
     if (!trimmed) return;
-    const exists = analysis.checklist.some(
-      (c) => c.text.toLowerCase() === trimmed.toLowerCase(),
-    );
-    if (exists) return;
+    if (
+      analysis.checklist.some(
+        (c) => c.text.toLowerCase() === trimmed.toLowerCase(),
+      )
+    ) {
+      return;
+    }
     onUpdateChecklist([
       ...analysis.checklist,
       {
@@ -188,17 +108,8 @@ export function AnalysisResultView({
     ]);
   };
 
-  const completedCount = analysis.checklist.filter((c) => c.completed).length;
-  const totalCount = analysis.checklist.length;
-  const progressPct =
-    totalCount > 0 ? Math.round((completedCount / totalCount) * 100) : 0;
-
   return (
-    <section
-      aria-label="CivicAid Structured Guidance"
-      className="space-y-6"
-    >
-      {/* Mode + Grounding Status Header */}
+    <section aria-label="CivicAid Structured Guidance" className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white px-5 py-4 shadow-xs">
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2">
@@ -280,7 +191,6 @@ export function AnalysisResultView({
         </div>
       </div>
 
-      {/* Prominent Emergency Banner */}
       {analysis.safety.isEmergency && (
         <div
           role="alert"
@@ -309,7 +219,6 @@ export function AnalysisResultView({
         </div>
       )}
 
-      {/* Medical Preparation Notice */}
       {analysis.safety.isMedical && (
         <div
           role="region"
@@ -347,7 +256,7 @@ export function AnalysisResultView({
                           setCopiedQuestions(true);
                           window.setTimeout(() => setCopiedQuestions(false), 2000);
                         }}
-                        className="inline-flex items-center gap-1 rounded-lg border border-teal-300 px-2.5 py-1 text-xs font-medium text-teal-900 hover:bg-teal-50"
+                        className="no-print inline-flex items-center gap-1 rounded-lg border border-teal-300 px-2.5 py-1 text-xs font-medium text-teal-900 hover:bg-teal-50"
                       >
                         <Copy className="h-3 w-3" aria-hidden="true" />
                         {copiedQuestions ? 'Copied!' : 'Copy Questions'}
@@ -365,7 +274,6 @@ export function AnalysisResultView({
         </div>
       )}
 
-      {/* 1. Concise Summary */}
       <article className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-base font-bold text-slate-900">
@@ -381,267 +289,24 @@ export function AnalysisResultView({
         </p>
       </article>
 
-      {/* 2. Key Facts (Editable), Uncertainties & Follow-Up Questions */}
-      <article className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h3 className="text-base font-bold text-slate-900">
-              2. Key Facts, Uncertainties &amp; Missing Information
-            </h3>
-            <p className="mt-0.5 text-xs text-slate-600">
-              Edit or add facts below if anything was misread or changed, then update guidance.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => setAddingFact((v) => !v)}
-            className="inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-          >
-            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-            Add Fact
-          </button>
-        </div>
+      <FactEditorSection
+        initialFacts={analysis.facts}
+        uncertainties={analysis.uncertainties}
+        followUpQuestions={analysis.followUpQuestions}
+        isUpdating={isUpdating}
+        onRefineWithEdits={onRefineWithEdits}
+      />
 
-        {/* Add Fact Inline Form */}
-        {addingFact && (
-          <form
-            onSubmit={handleAddFact}
-            className="mt-3 grid gap-2 rounded-xl border border-sky-200 bg-sky-50/70 p-3 sm:grid-cols-3"
-          >
-            <input
-              type="text"
-              value={newFactLabel}
-              onChange={(e) => setNewFactLabel(e.target.value)}
-              placeholder="Label (e.g., ZIP code)"
-              aria-label="New fact label"
-              className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
-            />
-            <input
-              type="text"
-              value={newFactValue}
-              onChange={(e) => setNewFactValue(e.target.value)}
-              placeholder="Detail (e.g., 78701)"
-              aria-label="New fact value"
-              className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
-            />
-            <div className="flex gap-2">
-              <button
-                type="submit"
-                className="rounded-lg bg-sky-800 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-900"
-              >
-                Save Fact
-              </button>
-              <button
-                type="button"
-                onClick={() => setAddingFact(false)}
-                className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700"
-              >
-                Cancel
-              </button>
-            </div>
-          </form>
-        )}
-
-        {/* Facts List */}
-        <ul className="mt-4 space-y-2.5">
-          {facts.map((fact) => (
-            <li
-              key={fact.id}
-              className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5"
-            >
-              {editingFactId === fact.id ? (
-                <div className="space-y-2">
-                  <div className="grid gap-2 sm:grid-cols-2">
-                    <input
-                      type="text"
-                      value={editLabel}
-                      onChange={(e) => setEditLabel(e.target.value)}
-                      aria-label="Edit fact label"
-                      className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
-                    />
-                    <input
-                      type="text"
-                      value={editValue}
-                      onChange={(e) => setEditValue(e.target.value)}
-                      aria-label="Edit fact value"
-                      className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
-                    />
-                  </div>
-                  <div className="flex gap-2">
-                    <button
-                      type="button"
-                      onClick={saveEditFact}
-                      className="rounded-lg bg-sky-800 px-3 py-1 text-xs font-semibold text-white hover:bg-sky-900"
-                    >
-                      Save Edit
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setEditingFactId(null)}
-                      className="rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs font-medium text-slate-700"
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div className="space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-xs font-bold uppercase tracking-wide text-slate-600">
-                        {fact.label}
-                      </span>
-                      <ProvenanceBadge
-                        provenance={fact.provenance}
-                        checkedAt={fact.checkedAt}
-                        userEdited={fact.userEdited}
-                      />
-                    </div>
-                    <p className="text-sm text-slate-900">{fact.value}</p>
-                    {fact.sourceName && (
-                      <p className="text-xs text-slate-600">
-                        Source:{' '}
-                        {fact.sourceUrl ? (
-                          <a
-                            href={fact.sourceUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="font-medium text-sky-800 underline hover:text-sky-950"
-                          >
-                            {fact.sourceName}
-                          </a>
-                        ) : (
-                          fact.sourceName
-                        )}
-                      </p>
-                    )}
-                    {fact.confidenceNote && (
-                      <p className="text-xs text-amber-900">{fact.confidenceNote}</p>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => startEditFact(fact)}
-                      className="rounded-lg p-1.5 text-slate-500 hover:bg-white hover:text-slate-900"
-                      aria-label={`Edit fact ${fact.label}`}
-                    >
-                      <Edit3 className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => deleteFact(fact.id)}
-                      className="rounded-lg p-1.5 text-slate-500 hover:bg-red-50 hover:text-red-700"
-                      aria-label={`Remove fact ${fact.label}`}
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                </div>
-              )}
-            </li>
-          ))}
-        </ul>
-
-        {factsDirty && (
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-300 bg-sky-50 px-4 py-2.5">
-            <span className="text-xs font-medium text-sky-950">
-              You updated extracted facts. Apply your edits to refresh the plan.
-            </span>
-            <button
-              type="button"
-              disabled={isUpdating}
-              onClick={() => onRefineWithEdits(facts, buildFollowUpPayload())}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-800 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-900 disabled:opacity-60"
-            >
-              <RefreshCw
-                className={`h-3.5 w-3.5 ${isUpdating ? 'animate-spin' : ''}`}
-                aria-hidden="true"
-              />
-              Apply Fact Edits &amp; Re-analyze
-            </button>
-          </div>
-        )}
-
-        {/* Uncertainties & Follow-Up Questions */}
-        <div className="mt-5 grid gap-4 md:grid-cols-2">
-          <div className="rounded-xl border border-amber-200 bg-amber-50/50 p-4">
-            <h4 className="flex items-center gap-1.5 text-sm font-bold text-slate-900">
-              <HelpCircle className="h-4 w-4 text-amber-700" aria-hidden="true" />
-              Uncertainties &amp; Missing Info
-            </h4>
-            {analysis.uncertainties.length === 0 ? (
-              <p className="mt-2 text-xs text-slate-600">
-                No major gaps flagged for this situation.
-              </p>
-            ) : (
-              <ul className="mt-2.5 space-y-2">
-                {analysis.uncertainties.map((u) => (
-                  <li key={u.id} className="text-xs text-slate-800">
-                    <span className="font-semibold">{u.description}</span>{' '}
-                    <span className="text-slate-600">({u.impact})</span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-
-          <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
-            <h4 className="text-sm font-bold text-slate-900">
-              Focused Follow-Up Questions
-            </h4>
-            {analysis.followUpQuestions.length === 0 ? (
-              <p className="mt-2 text-xs text-slate-600">
-                All current follow-up questions have been answered.
-              </p>
-            ) : (
-              <div className="mt-2.5 space-y-3">
-                {analysis.followUpQuestions.map((q) => (
-                  <div key={q.id} className="space-y-1">
-                    <label
-                      htmlFor={`fq-${q.id}`}
-                      className="block text-xs font-semibold text-slate-800"
-                    >
-                      {q.question}
-                    </label>
-                    <p className="text-[11px] text-slate-600">{q.whyItMatters}</p>
-                    <input
-                      id={`fq-${q.id}`}
-                      type="text"
-                      value={answers[q.id] ?? ''}
-                      onChange={(e) =>
-                        setAnswers((prev) => ({ ...prev, [q.id]: e.target.value }))
-                      }
-                      placeholder={q.placeholder || 'Type your answer...'}
-                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900"
-                    />
-                  </div>
-                ))}
-                <button
-                  type="button"
-                  disabled={isUpdating || (!hasPendingFollowUps && !factsDirty)}
-                  onClick={() => onRefineWithEdits(facts, buildFollowUpPayload())}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-sky-800 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-900 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  <RefreshCw
-                    className={`h-3.5 w-3.5 ${isUpdating ? 'animate-spin' : ''}`}
-                    aria-hidden="true"
-                  />
-                  Update Guidance with Answers
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-      </article>
-
-      {/* 3. Suggested Actions */}
       <article className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-base font-bold text-slate-900">
             3. Suggested Next Steps (Ordered by Urgency &amp; Effort)
           </h3>
-          <div className="no-print flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter suggested actions">
+          <div
+            className="no-print flex flex-wrap items-center gap-1.5"
+            role="group"
+            aria-label="Filter suggested actions"
+          >
             {(
               [
                 ['all', 'All Steps'],
@@ -672,28 +337,13 @@ export function AnalysisResultView({
         )}
 
         <ol className="mt-4 space-y-3">
-          {(() => {
-            const effortRank = { low: 0, medium: 1, high: 2 };
-            const filtered =
-              actionFilter === 'urgent_only'
-                ? analysis.actions.filter(
-                    (a) => a.urgency === 'immediate' || a.urgency === 'urgent',
-                  )
-                : actionFilter === 'low_effort'
-                  ? [...analysis.actions].sort(
-                      (a, b) => effortRank[a.effort] - effortRank[b.effort],
-                    )
-                  : analysis.actions;
-
-            if (filtered.length === 0) {
-              return (
-                <li className="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-4 text-xs text-slate-600">
-                  No actions match this filter. Switch to &ldquo;All Steps&rdquo; to view everything.
-                </li>
-              );
-            }
-
-            return filtered.map((action, index) => (
+          {filteredActions.length === 0 ? (
+            <li className="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-4 text-xs text-slate-600">
+              No actions match this filter. Switch to &ldquo;All Steps&rdquo; to view
+              everything.
+            </li>
+          ) : (
+            filteredActions.map((action, index) => (
               <li
                 key={action.id}
                 className="rounded-xl border border-slate-200 bg-slate-50/70 p-4"
@@ -730,7 +380,8 @@ export function AnalysisResultView({
                 </p>
                 {action.requiresConfirmation && (
                   <p className="mt-1.5 text-xs font-medium text-amber-900">
-                    User confirmation step: review details carefully before placing calls or sharing information.
+                    User confirmation step: review details carefully before placing calls
+                    or sharing information.
                   </p>
                 )}
                 {action.callScript && (
@@ -770,18 +421,18 @@ export function AnalysisResultView({
                   </p>
                 )}
               </li>
-            ));
-          })()}
+            ))
+          )}
         </ol>
       </article>
 
-      {/* 4. Relevant Resources & Services */}
       <article className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
         <h3 className="text-base font-bold text-slate-900">
           4. Relevant Resources &amp; Official Services
         </h3>
         <p className="mt-0.5 text-xs text-slate-600">
-          Every link shows its source attribution, verification status, and when it was checked.
+          Every link shows its source attribution, verification status, and when it was
+          checked.
         </p>
 
         <div className="mt-4 grid gap-3 sm:grid-cols-2">
@@ -832,150 +483,17 @@ export function AnalysisResultView({
         </div>
       </article>
 
-      {/* 5. Interactive Action Checklist */}
-      <article className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h3 className="flex items-center gap-2 text-base font-bold text-slate-900">
-              <ListChecks className="h-5 w-5 text-teal-700" aria-hidden="true" />
-              5. Your Action Checklist
-            </h3>
-            <p className="mt-0.5 text-xs text-slate-600">
-              {completedCount} of {totalCount} steps completed ({progressPct}%)
-            </p>
-          </div>
-
-          <div className="no-print flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                onSaveToLibrary();
-                setSavedNotice(true);
-                window.setTimeout(() => setSavedNotice(false), 2200);
-              }}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-teal-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-teal-800"
-            >
-              <Bookmark className="h-3.5 w-3.5" aria-hidden="true" />
-              {savedNotice ? 'Saved to My Lists!' : 'Save Action List'}
-            </button>
-            <button
-              type="button"
-              onClick={onRequestCopyBrief}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-            >
-              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-              Copy Brief
-            </button>
-            <button
-              type="button"
-              onClick={onRequestDownloadBrief}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-            >
-              <Download className="h-3.5 w-3.5" aria-hidden="true" />
-              Export .md
-            </button>
-            <button
-              type="button"
-              onClick={onRequestPrintBrief}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-            >
-              <Printer className="h-3.5 w-3.5" aria-hidden="true" />
-              Print / PDF
-            </button>
-          </div>
-        </div>
-
-        {/* Progress Bar */}
-        <div
-          className="mt-3 h-2 w-full overflow-hidden rounded-full bg-slate-200"
-          role="progressbar"
-          aria-valuenow={progressPct}
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-label="Checklist completion progress"
-        >
-          <div
-            className="h-full bg-teal-600 transition-all duration-300"
-            style={{ width: `${progressPct}%` }}
-          />
-        </div>
-
-        <ul className="mt-4 space-y-2">
-          {analysis.checklist.map((item) => (
-            <li
-              key={item.id}
-              className={`flex items-start justify-between gap-3 rounded-xl border p-3 ${
-                item.completed
-                  ? 'border-emerald-200 bg-emerald-50/50'
-                  : 'border-slate-200 bg-slate-50/60'
-              }`}
-            >
-              <button
-                type="button"
-                onClick={() => toggleChecklistItem(item.id)}
-                className="flex flex-1 items-start gap-2.5 text-left"
-                aria-pressed={item.completed}
-              >
-                {item.completed ? (
-                  <CheckSquare
-                    className="mt-0.5 h-5 w-5 shrink-0 text-teal-700"
-                    aria-hidden="true"
-                  />
-                ) : (
-                  <Square
-                    className="mt-0.5 h-5 w-5 shrink-0 text-slate-500"
-                    aria-hidden="true"
-                  />
-                )}
-                <span
-                  className={`text-sm ${
-                    item.completed ? 'text-slate-500 line-through' : 'text-slate-900'
-                  }`}
-                >
-                  {item.text}
-                </span>
-              </button>
-              <div className="flex shrink-0 items-center gap-2">
-                <UrgencyBadge urgency={item.urgency} />
-                <button
-                  type="button"
-                  onClick={() => deleteChecklistItem(item.id)}
-                  className="rounded-lg p-1 text-slate-400 hover:bg-red-50 hover:text-red-700"
-                  aria-label={`Remove checklist item ${item.text}`}
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            </li>
-          ))}
-        </ul>
-
-        {/* Add Custom Checklist Item */}
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            addChecklistItem(customChecklistText, 'soon');
-            setCustomChecklistText('');
-          }}
-          className="mt-3 flex gap-2"
-        >
-          <input
-            type="text"
-            value={customChecklistText}
-            onChange={(e) => setCustomChecklistText(e.target.value)}
-            placeholder="Add your own checklist step..."
-            aria-label="Add custom checklist step"
-            className="flex-1 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900"
-          />
-          <button
-            type="submit"
-            className="inline-flex items-center gap-1 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800"
-          >
-            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-            Add Step
-          </button>
-        </form>
-      </article>
+      <ChecklistSection
+        checklist={analysis.checklist}
+        onUpdateChecklist={onUpdateChecklist}
+        onAddStep={addChecklistItem}
+        onSaveToLibrary={onSaveToLibrary}
+        onRequestCopyBrief={onRequestCopyBrief}
+        onRequestDownloadBrief={onRequestDownloadBrief}
+        onRequestPrintBrief={onRequestPrintBrief}
+      />
     </section>
   );
 }
+
+export default AnalysisResultView;

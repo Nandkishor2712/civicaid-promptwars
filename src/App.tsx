@@ -1,30 +1,18 @@
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
   BookmarkCheck,
-  Camera,
   CheckCircle2,
   Compass,
   Contrast,
   Eraser,
-  FileText,
-  Globe,
-  Image as ImageIcon,
   Info,
   Loader2,
-  MapPin,
-  Mic,
-  Paperclip,
   RefreshCw,
   Search,
   ShieldCheck,
-  Sparkles,
-  Trash2,
   Type,
-  Upload,
-  Volume2,
-  X,
 } from 'lucide-react';
 import type {
   AnalyzeRequest,
@@ -45,6 +33,7 @@ import {
   fileToAttachment,
   formatBytes,
 } from './utils/fileHelpers';
+import { analyzeWithStream } from './utils/streamClient';
 import {
   buildReadAloudScript,
   CivicSpeechController,
@@ -53,11 +42,25 @@ import {
   PermissionModal,
   type PermissionDialogConfig,
 } from './components/PermissionModal';
-import { VoiceRecorderModal } from './components/VoiceRecorderModal';
-import { CameraCaptureModal } from './components/CameraCaptureModal';
-import { SavedListsDrawer } from './components/SavedListsDrawer';
-import { AnalysisResultView } from './components/AnalysisResultView';
+import { InputComposer } from './components/InputComposer';
 import { ProvenanceBadge } from './components/ProvenanceBadge';
+
+const AnalysisResultView = lazy(() => import('./components/AnalysisResultView'));
+const VoiceRecorderModal = lazy(() =>
+  import('./components/VoiceRecorderModal').then((m) => ({
+    default: m.VoiceRecorderModal,
+  })),
+);
+const CameraCaptureModal = lazy(() =>
+  import('./components/CameraCaptureModal').then((m) => ({
+    default: m.CameraCaptureModal,
+  })),
+);
+const SavedListsDrawer = lazy(() =>
+  import('./components/SavedListsDrawer').then((m) => ({
+    default: m.SavedListsDrawer,
+  })),
+);
 
 const SAVED_STORAGE_KEY = 'civicaid.savedLists.v1';
 const PREFS_STORAGE_KEY = 'civicaid.a11yPrefs.v1';
@@ -108,7 +111,6 @@ export function App() {
   const [scenarioHint, setScenarioHint] = useState<JourneyCategory | undefined>(
     undefined,
   );
-  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
 
   const [uiState, setUiState] = useState<'empty' | 'loading' | 'error' | 'result'>(
     'empty',
@@ -141,16 +143,18 @@ export function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const resultsRef = useRef<HTMLDivElement | null>(null);
   const speechRef = useRef<CivicSpeechController | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
-  const showToast = (msg: string) => {
+  const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
     window.setTimeout(() => setToastMessage(null), 3200);
-  };
+  }, []);
 
   useEffect(() => {
     speechRef.current = new CivicSpeechController();
     return () => {
       speechRef.current?.stop();
+      abortRef.current?.abort();
     };
   }, []);
 
@@ -186,31 +190,32 @@ export function App() {
     }
   }, [a11y]);
 
-  const askPermission = (
-    config: PermissionDialogConfig,
-    onApproved: () => void,
-  ) => {
-    pendingActionRef.current = onApproved;
-    setPermissionDialog(config);
-  };
+  const askPermission = useCallback(
+    (config: PermissionDialogConfig, onApproved: () => void) => {
+      pendingActionRef.current = onApproved;
+      setPermissionDialog(config);
+    },
+    [],
+  );
 
-  const handlePermissionConfirm = () => {
+  const handlePermissionConfirm = useCallback(() => {
     const action = pendingActionRef.current;
     pendingActionRef.current = null;
     setPermissionDialog(null);
     action?.();
-  };
+  }, []);
 
-  const handlePermissionCancel = () => {
+  const handlePermissionCancel = useCallback(() => {
     pendingActionRef.current = null;
     setPermissionDialog(null);
-  };
+  }, []);
 
   const runAnalysis = async (
     overrides?: Partial<AnalyzeRequest> & { isRefine?: boolean },
   ) => {
     speechRef.current?.stop();
     setIsSpeaking(false);
+    abortRef.current?.abort();
 
     const payload: AnalyzeRequest = {
       inputText: overrides?.inputText ?? inputText,
@@ -238,6 +243,9 @@ export function App() {
       return;
     }
 
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     if (overrides?.isRefine) {
       setIsRefining(true);
     } else {
@@ -250,106 +258,46 @@ export function App() {
     setErrorMessage('');
 
     try {
-      const res = await fetch('/api/analyze/stream', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(
-          (errData as { error?: string }).error || 'Analysis failed.',
-        );
-      }
-
-      const contentType = res.headers.get('content-type') || '';
-      if (!contentType.includes('text/event-stream') || !res.body) {
-        const data = (await res.json()) as CivicAidAnalysis;
-        setAnalysis(data);
-        setUiState('result');
-        return;
-      }
-
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
-      let finalResult: CivicAidAnalysis | null = null;
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-
-        const frames = buffer.split('\n\n');
-        buffer = frames.pop() ?? '';
-
-        for (const frame of frames) {
-          const lines = frame.split('\n');
-          let evName = 'message';
-          const dataLines: string[] = [];
-          for (const line of lines) {
-            if (line.startsWith('event:')) {
-              evName = line.slice(6).trim();
-            } else if (line.startsWith('data:')) {
-              dataLines.push(line.slice(5).trim());
-            }
-          }
-          if (dataLines.length === 0) continue;
-          const payloadJson = JSON.parse(dataLines.join('\n'));
-
-          if (evName === 'progress') {
-            const p = payloadJson as {
-              type: string;
-              stepIndex?: number;
-              message?: string;
-              query?: string;
-              text?: string;
-            };
-            if (p.type === 'stage') {
-              if (typeof p.stepIndex === 'number') setLoadingStep(p.stepIndex);
-              if (p.message) setStreamStatusMessage(p.message);
-            } else if (p.type === 'search_query' && p.query) {
-              setStreamQueries((prev) =>
-                prev.includes(p.query!) ? prev : [...prev, p.query!],
-              );
-            } else if (p.type === 'thought' && p.text) {
-              setStreamThought(p.text);
-            }
-          } else if (evName === 'result') {
-            finalResult = payloadJson as CivicAidAnalysis;
-          } else if (evName === 'error') {
-            throw new Error(
-              (payloadJson as { error?: string }).error ||
-                'Streaming analysis failed.',
+      const result = await analyzeWithStream(
+        payload,
+        {
+          onStage: (stepIndex, message) => {
+            setLoadingStep(stepIndex);
+            if (message) setStreamStatusMessage(message);
+          },
+          onSearchQuery: (query) => {
+            setStreamQueries((prev) =>
+              prev.includes(query) ? prev : [...prev, query],
             );
-          }
-        }
-      }
+          },
+          onThought: (text) => setStreamThought(text),
+        },
+        controller.signal,
+      );
 
-      if (!finalResult) {
-        throw new Error('Did not receive final structured guidance.');
-      }
-
-      setAnalysis(finalResult);
+      setAnalysis(result);
       setUiState('result');
       window.setTimeout(() => {
         resultsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }, 80);
     } catch (err) {
-      setErrorMessage(
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+      const msg =
         err instanceof Error
           ? err.message
-          : 'Could not complete analysis. Please try again.',
-      );
+          : 'Could not complete analysis. Please try again.';
+      setErrorMessage(msg);
       if (!overrides?.isRefine) {
         setUiState('error');
       } else {
-        showToast(
-          err instanceof Error ? err.message : 'Failed to update guidance.',
-        );
+        showToast(msg);
       }
     } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
       setIsRefining(false);
     }
   };
@@ -363,8 +311,7 @@ export function App() {
       : [];
     setAttachments(nextAttachments);
 
-    const nextLocation =
-      journey.suggestedLocation || locationContext || '';
+    const nextLocation = journey.suggestedLocation || locationContext || '';
     if (journey.suggestedLocation) {
       setLocationContext(journey.suggestedLocation);
       setShowLocationEditor(true);
@@ -395,36 +342,6 @@ export function App() {
     }
   };
 
-  const handleFilesSelected = async (
-    e: React.ChangeEvent<HTMLInputElement>,
-  ) => {
-    const files = Array.from(e.target.files ?? []);
-    e.target.value = '';
-    await ingestFiles(files);
-  };
-
-  const handleDropFiles = (e: React.DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    setIsDraggingFiles(false);
-    const dropped = Array.from(e.dataTransfer.files ?? []);
-    if (dropped.length === 0) return;
-    askPermission(
-      {
-        kind: 'files',
-        title: `Attach ${dropped.length} Dropped File(s)?`,
-        description:
-          'Files you dropped will be read locally and included in your CivicAid analysis request.',
-        details: dropped
-          .slice(0, 4)
-          .map((f) => `${f.name} (${formatBytes(f.size)})`),
-        confirmLabel: 'Attach File(s)',
-      },
-      () => {
-        void ingestFiles(dropped);
-      },
-    );
-  };
-
   const requestLocationAccess = () => {
     askPermission(
       {
@@ -447,8 +364,9 @@ export function App() {
         }
         navigator.geolocation.getCurrentPosition(
           (pos) => {
-            const coords = `${pos.coords.latitude.toFixed(3)}, ${pos.coords.longitude.toFixed(3)} (device GPS)`;
-            setLocationContext(coords);
+            setLocationContext(
+              `${pos.coords.latitude.toFixed(3)}, ${pos.coords.longitude.toFixed(3)} (device GPS)`,
+            );
             showToast('Location context added.');
           },
           () => {
@@ -462,57 +380,6 @@ export function App() {
     );
   };
 
-  const requestMicrophoneAccess = () => {
-    askPermission(
-      {
-        kind: 'microphone',
-        title: 'Allow Microphone for Voice Note?',
-        description:
-          'CivicAid will record your voice note locally so you can review and play it back before attaching it for analysis.',
-        details: [
-          'Recording starts only after you press "Start Recording".',
-          'You can listen and delete the recording before submitting.',
-        ],
-        confirmLabel: 'Open Voice Recorder',
-      },
-      () => setVoiceOpen(true),
-    );
-  };
-
-  const requestCameraAccess = () => {
-    askPermission(
-      {
-        kind: 'camera',
-        title: 'Allow Camera to Take a Photo?',
-        description:
-          'Use your camera to capture a public notice, street sign, medication label, or paper form.',
-        details: [
-          'You can preview and retake the photo before attaching it.',
-          'Camera stops immediately after you take a snapshot.',
-        ],
-        confirmLabel: 'Open Camera',
-      },
-      () => setCameraOpen(true),
-    );
-  };
-
-  const requestFileUpload = () => {
-    askPermission(
-      {
-        kind: 'files',
-        title: 'Attach Files or Photos for Analysis?',
-        description:
-          'Files you select (photos, PDFs, audio clips, or text notes) will be read locally and included in your CivicAid analysis request.',
-        details: [
-          'Maximum 6 files, up to 10 MB each.',
-          'You can remove any attachment before clicking Organize & Find Next Steps.',
-        ],
-        confirmLabel: 'Choose File(s)',
-      },
-      () => fileInputRef.current?.click(),
-    );
-  };
-
   const handleToggleSpeak = async () => {
     if (!analysis || !speechRef.current) return;
     if (isSpeaking) {
@@ -521,9 +388,8 @@ export function App() {
       return;
     }
     setIsSpeaking(true);
-    const script = buildReadAloudScript(analysis);
     await speechRef.current.speak(
-      script,
+      buildReadAloudScript(analysis),
       preferredMode,
       () => setIsSpeaking(false),
       (msg) => {
@@ -543,19 +409,16 @@ export function App() {
       mode: analysis.mode,
       analysis,
     };
-    setSavedLists((prev) => {
-      const withoutSame = prev.filter((r) => r.id !== record.id);
-      return [record, ...withoutSame].slice(0, 20);
-    });
+    setSavedLists((prev) => [
+      record,
+      ...prev.filter((r) => r.id !== record.id),
+    ].slice(0, 20));
     showToast('Action list saved to this browser.');
   };
 
   const handleChecklistUpdate = (nextChecklist: ChecklistItem[]) => {
     if (!analysis) return;
-    const updated: CivicAidAnalysis = {
-      ...analysis,
-      checklist: nextChecklist,
-    };
+    const updated: CivicAidAnalysis = { ...analysis, checklist: nextChecklist };
     setAnalysis(updated);
     setSavedLists((prev) =>
       prev.map((rec) =>
@@ -564,98 +427,8 @@ export function App() {
     );
   };
 
-  const requestCopyBrief = () => {
-    if (!analysis) return;
-    askPermission(
-      {
-        kind: 'share_export',
-        title: 'Confirm Copying Your Brief?',
-        description:
-          'This copies your structured summary, extracted details, resources, and checklist to your clipboard. Review for personal or medical details before pasting elsewhere.',
-        details: [
-          'Nothing is sent externally by CivicAid.',
-          'Make sure you trust the destination before pasting sensitive notes.',
-        ],
-        confirmLabel: 'Copy to Clipboard',
-      },
-      () => {
-        const md = buildExportMarkdown(analysis);
-        void navigator.clipboard.writeText(md);
-        showToast('Structured brief copied to clipboard.');
-      },
-    );
-  };
-
-  const requestCopyScript = (script: string, label: string) => {
-    askPermission(
-      {
-        kind: 'share_export',
-        title: 'Confirm Copying Call / Message Script?',
-        description: `Copies the suggested script for "${label}" to your clipboard so you can review and speak or send it yourself.`,
-        details: [
-          'CivicAid never places calls or sends messages automatically.',
-          'Verify specific names, times, and details before speaking or sending.',
-        ],
-        confirmLabel: 'Copy Script',
-      },
-      () => {
-        void navigator.clipboard.writeText(script);
-        showToast('Script copied to clipboard.');
-      },
-    );
-  };
-
-  const requestDownloadBrief = () => {
-    if (!analysis) return;
-    askPermission(
-      {
-        kind: 'share_export',
-        title: 'Confirm Exporting Action Brief?',
-        description:
-          'Downloads a Markdown (.md) file containing your summary, clinician/service details, and checklist to your device.',
-        details: [
-          'Contains any personal or medical facts currently in the brief.',
-          'Stored only locally on your device.',
-        ],
-        confirmLabel: 'Download .md Brief',
-      },
-      () => {
-        const md = buildExportMarkdown(analysis);
-        const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `${analysis.title
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, '-')
-          .replace(/^-|-$/g, '') || 'civicaid-brief'}.md`;
-        a.click();
-        URL.revokeObjectURL(url);
-        showToast('Brief downloaded.');
-      },
-    );
-  };
-
-  const requestPrintBrief = () => {
-    askPermission(
-      {
-        kind: 'share_export',
-        title: 'Print or Save 1-Page Brief as PDF?',
-        description:
-          'Opens your browser print dialog formatted cleanly for a clinician visit sheet or emergency go-bag copy.',
-        details: [
-          'Navigation bars and interactive buttons are hidden automatically in print view.',
-          'Check that personal or medical details are accurate before printing.',
-        ],
-        confirmLabel: 'Open Print Dialog',
-      },
-      () => {
-        window.setTimeout(() => window.print(), 100);
-      },
-    );
-  };
-
   const handleStartOver = () => {
+    abortRef.current?.abort();
     speechRef.current?.stop();
     setIsSpeaking(false);
     setInputText('');
@@ -667,33 +440,6 @@ export function App() {
     setErrorMessage('');
     setUiState('empty');
     window.scrollTo({ top: 0, behavior: 'smooth' });
-  };
-
-  const requestClearAllData = () => {
-    askPermission(
-      {
-        kind: 'clear_data',
-        title: 'Remove All Local CivicAid Data?',
-        description:
-          'This clears your current input, attached files, analysis results, location context, and all saved action lists from this browser.',
-        details: [
-          'Recommended on shared or public computers.',
-          'This action cannot be undone.',
-        ],
-        confirmLabel: 'Delete All Data',
-        danger: true,
-      },
-      () => {
-        handleStartOver();
-        setSavedLists([]);
-        try {
-          localStorage.removeItem(SAVED_STORAGE_KEY);
-        } catch {
-          // ignore
-        }
-        showToast('All local CivicAid data cleared.');
-      },
-    );
   };
 
   const isLiveAvailable = Boolean(health?.geminiConfigured);
@@ -712,7 +458,6 @@ export function App() {
         Skip to main content
       </a>
 
-      {/* Header */}
       <header className="no-print sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur-xs">
         <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
           <div className="flex items-center gap-3">
@@ -732,9 +477,7 @@ export function App() {
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() =>
-                setA11y((p) => ({ ...p, largeText: !p.largeText }))
-              }
+              onClick={() => setA11y((p) => ({ ...p, largeText: !p.largeText }))}
               aria-pressed={a11y.largeText}
               title="Toggle larger text size"
               className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs font-semibold ${
@@ -798,7 +541,32 @@ export function App() {
 
             <button
               type="button"
-              onClick={requestClearAllData}
+              onClick={() =>
+                askPermission(
+                  {
+                    kind: 'clear_data',
+                    title: 'Remove All Local CivicAid Data?',
+                    description:
+                      'This clears your current input, attached files, analysis results, location context, and all saved action lists from this browser.',
+                    details: [
+                      'Recommended on shared or public computers.',
+                      'This action cannot be undone.',
+                    ],
+                    confirmLabel: 'Delete All Data',
+                    danger: true,
+                  },
+                  () => {
+                    handleStartOver();
+                    setSavedLists([]);
+                    try {
+                      localStorage.removeItem(SAVED_STORAGE_KEY);
+                    } catch {
+                      // ignore
+                    }
+                    showToast('All local CivicAid data cleared.');
+                  },
+                )
+              }
               className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-red-300 hover:bg-red-50 hover:text-red-800"
             >
               <Eraser className="h-3.5 w-3.5" aria-hidden="true" />
@@ -807,7 +575,6 @@ export function App() {
           </div>
         </div>
 
-        {/* Mode / Setup Info Drawer */}
         {showSetupInfo && (
           <div className="border-t border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-700 sm:px-6">
             <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-3">
@@ -815,17 +582,15 @@ export function App() {
                 {isLiveAvailable ? (
                   <p>
                     <strong>Live Gemini API is active</strong> on the server using{' '}
-                    <code>{health?.model}</code> with Google Search grounding &amp; Gemini 3.8 TTS. Your API
-                    key remains strictly server-side.
+                    <code>{health?.model}</code> with Google Search grounding &amp; Gemini
+                    3.8 TTS. Your API key remains strictly server-side.
                   </p>
                 ) : (
                   <p>
                     <strong>Demo Mode is active:</strong> No <code>GEMINI_API_KEY</code>{' '}
                     is set in the server environment, so CivicAid shows realistic offline
                     samples and local structured parsing—never pretending live AI
-                    verification ran. To enable live Gemini + Google Search grounding, add{' '}
-                    <code>GEMINI_API_KEY</code> to <code>.env</code> and restart the
-                    server.
+                    verification ran.
                   </p>
                 )}
               </div>
@@ -847,12 +612,10 @@ export function App() {
         )}
       </header>
 
-      {/* Main Content */}
       <main
         id="main-content"
         className="mx-auto max-w-5xl space-y-6 px-4 py-6 sm:px-6 sm:py-8"
       >
-        {/* Toast feedback */}
         {toastMessage && (
           <div
             role="status"
@@ -864,7 +627,6 @@ export function App() {
           </div>
         )}
 
-        {/* Example Journeys */}
         <section aria-labelledby="journeys-heading" className="no-print">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <h2
@@ -930,274 +692,110 @@ export function App() {
           </div>
         </section>
 
-        {/* Unstructured Multimodal Input Composer (with Drag-and-Drop) */}
-        <section
-          aria-labelledby="input-heading"
-          onDragOver={(e) => {
-            e.preventDefault();
-            setIsDraggingFiles(true);
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          accept="image/*,audio/*,.pdf,.txt,.md,.csv,.json"
+          onChange={(e) => {
+            const files = Array.from(e.target.files ?? []);
+            e.target.value = '';
+            void ingestFiles(files);
           }}
-          onDragLeave={() => setIsDraggingFiles(false)}
-          onDrop={handleDropFiles}
-          className={`no-print relative rounded-2xl border bg-white p-5 shadow-xs transition sm:p-6 ${
-            isDraggingFiles
-              ? 'border-sky-600 ring-2 ring-sky-200'
-              : 'border-slate-200'
-          }`}
-        >
-          {isDraggingFiles && (
-            <div className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center rounded-2xl bg-sky-50/90 text-sky-900">
-              <Upload className="h-8 w-8" aria-hidden="true" />
-              <p className="mt-2 text-sm font-bold">
-                Drop photos, PDFs, audio, or notes here
-              </p>
-              <p className="text-xs text-sky-800">
-                CivicAid will confirm permission before attaching
-              </p>
-            </div>
-          )}
+          className="hidden"
+        />
 
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2
-                id="input-heading"
-                className="text-base font-bold text-slate-900"
-              >
-                Describe What Is Happening or Add Files
-              </h2>
-              <p className="mt-0.5 text-xs text-slate-600">
-                Type, paste, drop files, record voice, or snap a photo of a public notice, traffic alert, or medical notes.
-              </p>
-            </div>
-            {(inputText.trim() || attachments.length > 0 || locationContext) && (
-              <button
-                type="button"
-                onClick={handleStartOver}
-                className="inline-flex items-center gap-1 text-xs font-semibold text-slate-600 hover:text-slate-900"
-              >
-                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                Reset Input
-              </button>
-            )}
-          </div>
+        <InputComposer
+          inputText={inputText}
+          onInputTextChange={(val) => {
+            setInputText(val);
+            if (scenarioHint) setScenarioHint(undefined);
+          }}
+          readingLevel={readingLevel}
+          onReadingLevelChange={setReadingLevel}
+          targetLanguage={targetLanguage}
+          onTargetLanguageChange={setTargetLanguage}
+          locationContext={locationContext}
+          showLocationEditor={showLocationEditor}
+          onLocationChange={setLocationContext}
+          onClearLocation={() => {
+            setLocationContext('');
+            setShowLocationEditor(false);
+          }}
+          attachments={attachments}
+          onRemoveAttachment={(id) =>
+            setAttachments((prev) => prev.filter((a) => a.id !== id))
+          }
+          onDropFiles={(dropped) =>
+            askPermission(
+              {
+                kind: 'files',
+                title: `Attach ${dropped.length} Dropped File(s)?`,
+                description:
+                  'Files you dropped will be read locally and included in your CivicAid analysis request.',
+                details: dropped
+                  .slice(0, 4)
+                  .map((f) => `${f.name} (${formatBytes(f.size)})`),
+                confirmLabel: 'Attach File(s)',
+              },
+              () => void ingestFiles(dropped),
+            )
+          }
+          onRequestMicrophone={() =>
+            askPermission(
+              {
+                kind: 'microphone',
+                title: 'Allow Microphone for Voice Note?',
+                description:
+                  'CivicAid will record your voice note locally so you can review and play it back before attaching it for analysis.',
+                details: [
+                  'Recording starts only after you press "Start Recording".',
+                  'You can listen and delete the recording before submitting.',
+                ],
+                confirmLabel: 'Open Voice Recorder',
+              },
+              () => setVoiceOpen(true),
+            )
+          }
+          onRequestCamera={() =>
+            askPermission(
+              {
+                kind: 'camera',
+                title: 'Allow Camera to Take a Photo?',
+                description:
+                  'Use your camera to capture a public notice, street sign, medication label, or paper form.',
+                details: [
+                  'You can preview and retake the photo before attaching it.',
+                  'Camera stops immediately after you take a snapshot.',
+                ],
+                confirmLabel: 'Open Camera',
+              },
+              () => setCameraOpen(true),
+            )
+          }
+          onRequestFileUpload={() =>
+            askPermission(
+              {
+                kind: 'files',
+                title: 'Attach Files or Photos for Analysis?',
+                description:
+                  'Files you select (photos, PDFs, audio clips, or text notes) will be read locally and included in your CivicAid analysis request.',
+                details: [
+                  'Maximum 6 files, up to 10 MB each.',
+                  'Large images are resized locally for faster uploads.',
+                ],
+                confirmLabel: 'Choose File(s)',
+              },
+              () => fileInputRef.current?.click(),
+            )
+          }
+          onRequestLocation={requestLocationAccess}
+          onSubmit={() => void runAnalysis()}
+          onReset={handleStartOver}
+          isLoading={uiState === 'loading'}
+        />
 
-          <div className="mt-3">
-            <label htmlFor="situation-input" className="sr-only">
-              Situation details, notice text, or notes
-            </label>
-            <textarea
-              id="situation-input"
-              rows={5}
-              value={inputText}
-              onChange={(e) => {
-                setInputText(e.target.value);
-                if (scenarioHint) setScenarioHint(undefined);
-              }}
-              placeholder="Example: Water is rising near our basement stairs, power is flickering, and I'm not sure if the high school shelter down the street is actually open..."
-              className="w-full rounded-xl border border-slate-300 bg-slate-50/50 p-3.5 text-sm leading-relaxed text-slate-900 placeholder:text-slate-400 focus:bg-white"
-            />
-          </div>
-
-          {/* Reading Level & Language Controls */}
-          <div className="mt-3 flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-xs">
-            <div className="flex items-center gap-2">
-              <label htmlFor="reading-level-select" className="font-semibold text-slate-700">
-                Clarity:
-              </label>
-              <select
-                id="reading-level-select"
-                value={readingLevel}
-                onChange={(e) => setReadingLevel(e.target.value as ReadingLevel)}
-                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-800"
-              >
-                <option value="standard">Standard Detail</option>
-                <option value="simple">Simple Plain Language</option>
-              </select>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <Globe className="h-3.5 w-3.5 text-slate-600" aria-hidden="true" />
-              <label htmlFor="language-select" className="font-semibold text-slate-700">
-                Output Language:
-              </label>
-              <select
-                id="language-select"
-                value={targetLanguage}
-                onChange={(e) => setTargetLanguage(e.target.value as TargetLanguage)}
-                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-800"
-              >
-                <option value="en">English</option>
-                <option value="es">Español (Spanish)</option>
-                <option value="hi">हिन्दी (Hindi)</option>
-                <option value="fr">Français (French)</option>
-                <option value="ar">العربية (Arabic)</option>
-                <option value="zh">中文 (Chinese)</option>
-              </select>
-            </div>
-          </div>
-
-          {/* Optional Location Context Box */}
-          {showLocationEditor && (
-            <div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-sky-200 bg-sky-50/60 px-3.5 py-2.5">
-              <MapPin className="h-4 w-4 shrink-0 text-sky-800" aria-hidden="true" />
-              <label htmlFor="location-input" className="text-xs font-semibold text-slate-800">
-                Location Context (optional):
-              </label>
-              <input
-                id="location-input"
-                type="text"
-                value={locationContext}
-                onChange={(e) => setLocationContext(e.target.value)}
-                placeholder="City, State or ZIP code"
-                className="min-w-[180px] flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900"
-              />
-              <button
-                type="button"
-                onClick={() => {
-                  setLocationContext('');
-                  setShowLocationEditor(false);
-                }}
-                className="rounded-lg p-1 text-slate-500 hover:bg-white hover:text-slate-800"
-                aria-label="Remove location context"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          )}
-
-          {/* Attachments List with Rich Inline Previews */}
-          {attachments.length > 0 && (
-            <ul
-              aria-label="Attached files"
-              className="mt-3 grid gap-2.5 sm:grid-cols-2"
-            >
-              {attachments.map((att) => (
-                <li
-                  key={att.id}
-                  className="flex items-start justify-between gap-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-800"
-                >
-                  <div className="min-w-0 flex-1 space-y-1.5">
-                    <div className="flex items-center gap-2">
-                      {att.kind === 'image' ? (
-                        <ImageIcon className="h-4 w-4 shrink-0 text-sky-800" aria-hidden="true" />
-                      ) : att.kind === 'audio' ? (
-                        <Volume2 className="h-4 w-4 shrink-0 text-teal-700" aria-hidden="true" />
-                      ) : (
-                        <FileText className="h-4 w-4 shrink-0 text-indigo-700" aria-hidden="true" />
-                      )}
-                      <span className="truncate font-semibold">{att.name}</span>
-                      <span className="shrink-0 text-slate-500">
-                        ({formatBytes(att.size)})
-                      </span>
-                    </div>
-
-                    {att.kind === 'image' && att.dataBase64 && (
-                      <img
-                        src={`data:${att.mimeType};base64,${att.dataBase64}`}
-                        alt={`Preview of ${att.name}`}
-                        className="max-h-28 w-full rounded-lg border border-slate-200 bg-white object-contain"
-                      />
-                    )}
-                    {att.kind === 'audio' && att.dataBase64 && (
-                      <audio
-                        controls
-                        src={`data:${att.mimeType};base64,${att.dataBase64}`}
-                        className="h-8 w-full"
-                      />
-                    )}
-                    {att.textContent && (
-                      <pre className="max-h-20 overflow-hidden whitespace-pre-wrap rounded-lg border border-slate-200 bg-white p-2 font-mono text-[11px] text-slate-700">
-                        {att.textContent.slice(0, 180)}
-                        {att.textContent.length > 180 ? '...' : ''}
-                      </pre>
-                    )}
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setAttachments((prev) => prev.filter((a) => a.id !== att.id))
-                    }
-                    className="rounded p-1 text-slate-500 hover:bg-white hover:text-red-700"
-                    aria-label={`Remove attachment ${att.name}`}
-                  >
-                    <X className="h-4 w-4" />
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            accept="image/*,audio/*,.pdf,.txt,.md,.csv,.json"
-            onChange={handleFilesSelected}
-            className="hidden"
-          />
-
-          {/* Multimodal Action Row */}
-          <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={requestMicrophoneAccess}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-              >
-                <Mic className="h-4 w-4 text-sky-800" aria-hidden="true" />
-                Voice Note
-              </button>
-              <button
-                type="button"
-                onClick={requestCameraAccess}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-              >
-                <Camera className="h-4 w-4 text-sky-800" aria-hidden="true" />
-                Take Photo
-              </button>
-              <button
-                type="button"
-                onClick={requestFileUpload}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-              >
-                <Paperclip className="h-4 w-4 text-sky-800" aria-hidden="true" />
-                Attach File / Photo
-              </button>
-              <button
-                type="button"
-                onClick={requestLocationAccess}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-              >
-                <MapPin className="h-4 w-4 text-sky-800" aria-hidden="true" />
-                {locationContext ? 'Update Location' : 'Add Location'}
-              </button>
-            </div>
-
-            <button
-              type="button"
-              disabled={uiState === 'loading'}
-              onClick={() => void runAnalysis()}
-              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-sky-900 px-5 py-2.5 text-sm font-semibold text-white shadow-xs hover:bg-sky-950 disabled:opacity-60 sm:w-auto"
-            >
-              {uiState === 'loading' ? (
-                <>
-                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                  Organizing...
-                </>
-              ) : (
-                <>
-                  <Sparkles className="h-4 w-4" aria-hidden="true" />
-                  Organize &amp; Find Next Steps
-                </>
-              )}
-            </button>
-          </div>
-        </section>
-
-        {/* Results / State Area */}
         <div ref={resultsRef} aria-live="polite">
-          {/* Empty State */}
           {uiState === 'empty' && (
             <section
               aria-label="How CivicAid works"
@@ -1207,7 +805,8 @@ export function App() {
                 How CivicAid Turns Chaos into Trusted Action
               </h3>
               <p className="mt-1 text-sm text-slate-600">
-                Choose an example journey above or describe any messy situation in your own words. Every response clearly separates:
+                Choose an example journey above or describe any messy situation in your own
+                words. Every response clearly separates:
               </p>
               <div className="mt-4 flex flex-wrap gap-3">
                 <ProvenanceBadge provenance="user_provided" />
@@ -1219,41 +818,52 @@ export function App() {
                   <strong className="block text-slate-900">
                     1–2. Summary, Facts &amp; Gaps
                   </strong>
-                  Editable extracted facts, explicit uncertainties, and focused follow-up questions.
+                  Editable extracted facts, explicit uncertainties, and focused follow-up
+                  questions.
                 </div>
                 <div className="rounded-xl bg-slate-50 p-3.5">
                   <strong className="block text-slate-900">
                     3–4. Urgency Steps &amp; Official Links
                   </strong>
-                  Ordered by urgency &amp; effort, with ready-to-use call scripts and verification timestamps.
+                  Ordered by urgency &amp; effort, with ready-to-use call scripts and
+                  verification timestamps.
                 </div>
                 <div className="rounded-xl bg-slate-50 p-3.5">
                   <strong className="block text-slate-900">
                     5. Persistent Checklist &amp; Safety
                   </strong>
-                  Emergency 911 guardrails, non-diagnostic medical prep, read-aloud audio, and 1-page print sheets.
+                  Emergency 911 guardrails, non-diagnostic medical prep, read-aloud audio,
+                  and 1-page print sheets.
                 </div>
               </div>
             </section>
           )}
 
-          {/* Live Streaming Loading State */}
           {uiState === 'loading' && (
             <section
               aria-label="Analyzing your input"
               className="rounded-2xl border border-sky-200 bg-white p-6 shadow-xs"
             >
-              <div className="flex items-center gap-3">
-                <Loader2
-                  className="h-6 w-6 animate-spin text-sky-800"
-                  aria-hidden="true"
-                />
-                <div>
-                  <h3 className="text-base font-bold text-slate-900">
-                    Organizing your situation...
-                  </h3>
-                  <p className="text-xs text-slate-600">{streamStatusMessage}</p>
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <Loader2
+                    className="h-6 w-6 animate-spin text-sky-800"
+                    aria-hidden="true"
+                  />
+                  <div>
+                    <h3 className="text-base font-bold text-slate-900">
+                      Organizing your situation...
+                    </h3>
+                    <p className="text-xs text-slate-600">{streamStatusMessage}</p>
+                  </div>
                 </div>
+                <button
+                  type="button"
+                  onClick={handleStartOver}
+                  className="rounded-lg border border-slate-300 px-3 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
               </div>
               <ol className="mt-4 grid gap-2 text-xs sm:grid-cols-3">
                 {[
@@ -1299,7 +909,6 @@ export function App() {
             </section>
           )}
 
-          {/* Error State */}
           {uiState === 'error' && (
             <section
               role="alert"
@@ -1327,9 +936,7 @@ export function App() {
                     {!effectiveDemo && (
                       <button
                         type="button"
-                        onClick={() =>
-                          void runAnalysis({ preferredMode: 'demo' })
-                        }
+                        onClick={() => void runAnalysis({ preferredMode: 'demo' })}
                         className="rounded-xl border border-red-300 bg-white px-3.5 py-2 text-xs font-semibold text-red-900 hover:bg-red-100"
                       >
                         Run in Demo Mode Instead
@@ -1341,81 +948,181 @@ export function App() {
             </section>
           )}
 
-          {/* Result State */}
           {uiState === 'result' && analysis && (
-            <AnalysisResultView
-              analysis={analysis}
-              isUpdating={isRefining}
-              isSpeaking={isSpeaking}
-              onToggleSpeak={() => void handleToggleSpeak()}
-              onRefineWithEdits={(
-                editedFacts: CivicFact[],
-                followUpAnswers: FollowUpAnswer[],
-              ) =>
-                void runAnalysis({
-                  editedFacts,
-                  followUpAnswers,
-                  isRefine: true,
-                })
+            <Suspense
+              fallback={
+                <div className="rounded-2xl border border-slate-200 bg-white p-6 text-xs text-slate-600">
+                  Rendering structured guidance...
+                </div>
               }
-              onUpdateChecklist={handleChecklistUpdate}
-              onSaveToLibrary={handleSaveToLibrary}
-              onRequestCopyBrief={requestCopyBrief}
-              onRequestDownloadBrief={requestDownloadBrief}
-              onRequestCopyScript={requestCopyScript}
-              onRequestPrintBrief={requestPrintBrief}
-              onStartOver={handleStartOver}
-            />
+            >
+              <AnalysisResultView
+                analysis={analysis}
+                isUpdating={isRefining}
+                isSpeaking={isSpeaking}
+                onToggleSpeak={() => void handleToggleSpeak()}
+                onRefineWithEdits={(
+                  editedFacts: CivicFact[],
+                  followUpAnswers: FollowUpAnswer[],
+                ) =>
+                  void runAnalysis({
+                    editedFacts,
+                    followUpAnswers,
+                    isRefine: true,
+                  })
+                }
+                onUpdateChecklist={handleChecklistUpdate}
+                onSaveToLibrary={handleSaveToLibrary}
+                onRequestCopyBrief={() =>
+                  askPermission(
+                    {
+                      kind: 'share_export',
+                      title: 'Confirm Copying Your Brief?',
+                      description:
+                        'This copies your structured summary, extracted details, resources, and checklist to your clipboard. Review for personal or medical details before pasting elsewhere.',
+                      details: [
+                        'Nothing is sent externally by CivicAid.',
+                        'Make sure you trust the destination before pasting sensitive notes.',
+                      ],
+                      confirmLabel: 'Copy to Clipboard',
+                    },
+                    () => {
+                      void navigator.clipboard.writeText(
+                        buildExportMarkdown(analysis),
+                      );
+                      showToast('Structured brief copied to clipboard.');
+                    },
+                  )
+                }
+                onRequestDownloadBrief={() =>
+                  askPermission(
+                    {
+                      kind: 'share_export',
+                      title: 'Confirm Exporting Action Brief?',
+                      description:
+                        'Downloads a Markdown (.md) file containing your summary, clinician/service details, and checklist to your device.',
+                      details: [
+                        'Contains any personal or medical facts currently in the brief.',
+                        'Stored only locally on your device.',
+                      ],
+                      confirmLabel: 'Download .md Brief',
+                    },
+                    () => {
+                      const md = buildExportMarkdown(analysis);
+                      const blob = new Blob([md], {
+                        type: 'text/markdown;charset=utf-8',
+                      });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = `${
+                        analysis.title
+                          .toLowerCase()
+                          .replace(/[^a-z0-9]+/g, '-')
+                          .replace(/^-|-$/g, '') || 'civicaid-brief'
+                      }.md`;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                      showToast('Brief downloaded.');
+                    },
+                  )
+                }
+                onRequestCopyScript={(script, label) =>
+                  askPermission(
+                    {
+                      kind: 'share_export',
+                      title: 'Confirm Copying Call / Message Script?',
+                      description: `Copies the suggested script for "${label}" to your clipboard so you can review and speak or send it yourself.`,
+                      details: [
+                        'CivicAid never places calls or sends messages automatically.',
+                        'Verify specific names, times, and details before speaking or sending.',
+                      ],
+                      confirmLabel: 'Copy Script',
+                    },
+                    () => {
+                      void navigator.clipboard.writeText(script);
+                      showToast('Script copied to clipboard.');
+                    },
+                  )
+                }
+                onRequestPrintBrief={() =>
+                  askPermission(
+                    {
+                      kind: 'share_export',
+                      title: 'Print or Save 1-Page Brief as PDF?',
+                      description:
+                        'Opens your browser print dialog formatted cleanly for a clinician visit sheet or emergency go-bag copy.',
+                      details: [
+                        'Navigation bars and interactive buttons are hidden automatically in print view.',
+                        'Check that personal or medical details are accurate before printing.',
+                      ],
+                      confirmLabel: 'Open Print Dialog',
+                    },
+                    () => {
+                      window.setTimeout(() => window.print(), 100);
+                    },
+                  )
+                }
+                onStartOver={handleStartOver}
+              />
+            </Suspense>
           )}
         </div>
       </main>
 
-      {/* Modals & Drawers */}
       <PermissionModal
         config={permissionDialog}
         onConfirm={handlePermissionConfirm}
         onCancel={handlePermissionCancel}
       />
 
-      <VoiceRecorderModal
-        open={voiceOpen}
-        onClose={() => setVoiceOpen(false)}
-        onSaveRecording={(att, transcript) => {
-          setAttachments((prev) => [...prev, att].slice(0, 6));
-          if (transcript) {
-            setInputText((prev) =>
-              prev.trim()
-                ? `${prev.trim()}\n\n[Voice note transcript]: ${transcript}`
-                : transcript,
-            );
-          }
-          showToast('Voice note attached.');
-        }}
-      />
+      <Suspense fallback={null}>
+        {voiceOpen && (
+          <VoiceRecorderModal
+            open={voiceOpen}
+            onClose={() => setVoiceOpen(false)}
+            onSaveRecording={(att, transcript) => {
+              setAttachments((prev) => [...prev, att].slice(0, 6));
+              if (transcript) {
+                setInputText((prev) =>
+                  prev.trim()
+                    ? `${prev.trim()}\n\n[Voice note transcript]: ${transcript}`
+                    : transcript,
+                );
+              }
+              showToast('Voice note attached.');
+            }}
+          />
+        )}
 
-      <CameraCaptureModal
-        open={cameraOpen}
-        onClose={() => setCameraOpen(false)}
-        onCapturePhoto={(att) => {
-          setAttachments((prev) => [...prev, att].slice(0, 6));
-          showToast('Photo captured and attached.');
-        }}
-      />
+        {cameraOpen && (
+          <CameraCaptureModal
+            open={cameraOpen}
+            onClose={() => setCameraOpen(false)}
+            onCapturePhoto={(att) => {
+              setAttachments((prev) => [...prev, att].slice(0, 6));
+              showToast('Photo captured and attached.');
+            }}
+          />
+        )}
 
-      <SavedListsDrawer
-        open={drawerOpen}
-        records={savedLists}
-        onClose={() => setDrawerOpen(false)}
-        onLoadRecord={(rec) => {
-          setAnalysis(rec.analysis);
-          setUiState('result');
-          showToast(`Loaded "${rec.title}".`);
-        }}
-        onDeleteRecord={(id) => {
-          setSavedLists((prev) => prev.filter((r) => r.id !== id));
-          showToast('Saved list removed.');
-        }}
-      />
+        {drawerOpen && (
+          <SavedListsDrawer
+            open={drawerOpen}
+            records={savedLists}
+            onClose={() => setDrawerOpen(false)}
+            onLoadRecord={(rec) => {
+              setAnalysis(rec.analysis);
+              setUiState('result');
+              showToast(`Loaded "${rec.title}".`);
+            }}
+            onDeleteRecord={(id) => {
+              setSavedLists((prev) => prev.filter((r) => r.id !== id));
+              showToast('Saved list removed.');
+            }}
+          />
+        )}
+      </Suspense>
     </div>
   );
 }

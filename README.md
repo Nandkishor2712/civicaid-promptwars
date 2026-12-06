@@ -72,10 +72,8 @@ CivicAid includes a multi-stage [`Dockerfile`](Dockerfile) configured for Cloud 
      --set-env-vars GEMINI_API_KEY=your_api_key_here
    ```
 
-## Deploying to Netlify
+## Deploying to Render
 
-CivicAid also includes [`netlify.toml`](netlify.toml) and Netlify Functions (`netlify/functions/api-*.mts`) for `/api/health`, `/api/analyze`, `/api/analyze/stream`, and `/api/tts`:
-
-1. Import the GitHub repository in Netlify (**Add new project → Import an existing project**).
-2. Netlify auto-reads `netlify.toml` (`npm run build`, publish `dist/`, functions `netlify/functions/`).
-3. *(Optional)* In **Project configuration → Environment variables**, add `GEMINI_API_KEY` (scoped to **Functions**, marked secret) for Live Gemini + Google Search grounding + Gemini 3.8 TTS; without it, the site runs in Demo Mode.
+1. Connect your GitHub repository in **Render → New Web Service**.
+2. Select **Docker** (uses [`Dockerfile`](Dockerfile)) and **Free** (or any) instance type.
+3. *(Optional)* Add `GEMINI_API_KEY` under **Environment Variables** for Live Gemini mode (without it, CivicAid runs in Demo Mode).
