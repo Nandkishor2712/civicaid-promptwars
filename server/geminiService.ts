@@ -9,6 +9,7 @@ import { geminiResponseJsonSchema } from './schema.js';
 import { classifyDomainTrust } from './trustUtils.js';
 
 export const GEMINI_MODEL = 'gemini-4-hydrogen';
+export const GEMINI_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 export const GEMINI_TTS_MODEL = 'gemini-3.8-flash-tts';
 
 export function getRuntimeEnv(name: string): string | undefined {
@@ -58,6 +59,24 @@ CRITICAL SAFETY & TRUST RULES:
 6. ACTION ORDERING: Order "actions" from highest urgency and lowest effort first ("immediate" -> "urgent" -> "soon" -> "routine").
 7. RESOURCES: Only provide real, official, authoritative URLs (such as .gov, .org, official transit/utility/public health portals) found via Google Search or well-known official public safety portals. Set verificationStatus to "google_search_verified" only if retrieved via Google Search in this turn; otherwise use "official_directory" or "unverified_suggestion".`;
 
+const JSON_FALLBACK_INSTRUCTION = `${SYSTEM_INSTRUCTION}
+
+OUTPUT FORMAT REQUIREMENT:
+Return ONLY valid JSON matching this top-level structure (no markdown code fences, no extra prose):
+{
+  "category": "emergency_weather" | "traffic_disruption" | "public_notice" | "medical_prep" | "general",
+  "title": string,
+  "summary": string,
+  "summaryProvenanceNote": string,
+  "safety": { "isEmergency": boolean, "emergencyReason"?: string, "emergencyInstruction"?: string, "isMedical": boolean, "medicalNotice"?: string, "clinicianQuestions"?: string[], "confirmationWarning"?: string },
+  "facts": [{ "id": string, "label": string, "value": string, "provenance": "user_provided" | "sourced_fact" | "ai_suggestion", "sourceName"?: string, "sourceUrl"?: string, "confidenceNote"?: string }],
+  "uncertainties": [{ "id": string, "description": string, "impact": string }],
+  "followUpQuestions": [{ "id": string, "question": string, "whyItMatters": string, "placeholder"?: string }],
+  "actions": [{ "id": string, "title": string, "description": string, "urgency": "immediate" | "urgent" | "soon" | "routine", "effort": "low" | "medium" | "high", "timeframe": string, "provenance": "user_provided" | "sourced_fact" | "ai_suggestion", "sourceName"?: string, "sourceUrl"?: string, "requiresConfirmation"?: boolean, "callScript"?: string }],
+  "resources": [{ "id": string, "name": string, "description": string, "url": string, "contactInfo"?: string, "sourceAttribution": string, "verificationStatus": "google_search_verified" | "official_directory" | "unverified_suggestion" }],
+  "checklist": [{ "id": string, "text": string, "urgency": "immediate" | "urgent" | "soon" | "routine", "provenance": "user_provided" | "sourced_fact" | "ai_suggestion" }]
+}`;
+
 type InteractionContentBlock =
   | { type: 'text'; text: string }
   | { type: 'image'; data: string; mime_type: string }
@@ -73,6 +92,43 @@ export type StreamProgressEvent =
   | { type: 'stage'; stepIndex: number; message: string }
   | { type: 'search_query'; query: string }
   | { type: 'thought'; text: string };
+
+async function extractSdkErrorDetails(err: unknown): Promise<string> {
+  if (!err || typeof err !== 'object') {
+    return String(err);
+  }
+  const e = err as {
+    message?: string;
+    status?: number;
+    statusCode?: number;
+    body?: string;
+    error?: { message?: string };
+    data$?: { error?: { message?: string }; message?: string };
+    httpMeta?: { response?: { text?: () => Promise<string>; clone?: () => { text?: () => Promise<string> } } };
+  };
+
+  let responseText = '';
+  try {
+    const resp = e.httpMeta?.response;
+    if (resp?.clone) {
+      responseText = (await resp.clone().text?.()) || '';
+    } else if (resp?.text) {
+      responseText = (await resp.text()) || '';
+    }
+  } catch {
+    // ignore stream already read
+  }
+
+  return (
+    responseText ||
+    e.error?.message ||
+    e.data$?.error?.message ||
+    e.data$?.message ||
+    e.body ||
+    e.message ||
+    'Unknown Gemini API error'
+  );
+}
 
 function buildInputBlocks(
   req: AnalyzeRequest,
@@ -144,7 +200,14 @@ function buildInputBlocks(
         text: `Attached text file "${att.name}" (${att.mimeType}):\n"""\n${att.textContent}\n"""`,
       });
     } else if (att.dataBase64) {
-      if (att.kind === 'image') {
+      // Gemini image blocks accept raster formats (PNG/JPEG/WEBP/HEIC); decode SVG markup as text
+      if (att.mimeType === 'image/svg+xml') {
+        const svgText = Buffer.from(att.dataBase64, 'base64').toString('utf8');
+        inputBlocks.push({
+          type: 'text',
+          text: `Attached SVG notice/diagram "${att.name}":\n"""\n${svgText.slice(0, 20_000)}\n"""`,
+        });
+      } else if (att.kind === 'image') {
         inputBlocks.push({
           type: 'image',
           data: att.dataBase64,
@@ -208,13 +271,34 @@ function extractGroundingMetadata(interaction: unknown): ExtractedGrounding {
   return { queries, citations };
 }
 
+function parseJsonObjectFromOutput(rawText: string): Record<string, unknown> {
+  const trimmed = rawText.trim();
+  try {
+    return JSON.parse(trimmed) as Record<string, unknown>;
+  } catch {
+    const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (fenced?.[1]) {
+      return JSON.parse(fenced[1].trim()) as Record<string, unknown>;
+    }
+    const firstBrace = trimmed.indexOf('{');
+    const lastBrace = trimmed.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      return JSON.parse(
+        trimmed.slice(firstBrace, lastBrace + 1),
+      ) as Record<string, unknown>;
+    }
+    throw new Error('Gemini output was not valid JSON.');
+  }
+}
+
 function normalizeGeminiAnalysis(
   rawText: string,
   grounding: ExtractedGrounding,
   now: string,
   req: AnalyzeRequest,
+  modelUsed: string,
 ): CivicAidAnalysis {
-  const parsed = JSON.parse(rawText) as Omit<
+  const parsed = parseJsonObjectFromOutput(rawText) as unknown as Omit<
     CivicAidAnalysis,
     'id' | 'createdAt' | 'mode' | 'modelUsed' | 'groundingUsed' | 'groundingQueries'
   >;
@@ -274,7 +358,7 @@ function normalizeGeminiAnalysis(
     id: `gemini-${Date.now()}`,
     createdAt: now,
     mode: 'live_gemini',
-    modelUsed: GEMINI_MODEL,
+    modelUsed,
     groundingUsed,
     groundingQueries: grounding.queries,
     readingLevel: req.readingLevel ?? 'standard',
@@ -303,6 +387,20 @@ function normalizeGeminiAnalysis(
   };
 }
 
+interface InteractionAttempt {
+  model: string;
+  useTools: boolean;
+  useSchema: boolean;
+}
+
+const ATTEMPTS: InteractionAttempt[] = [
+  { model: GEMINI_MODEL, useTools: true, useSchema: true },
+  { model: GEMINI_MODEL, useTools: true, useSchema: false },
+  { model: GEMINI_MODEL, useTools: false, useSchema: true },
+  { model: GEMINI_FALLBACK_MODEL, useTools: true, useSchema: false },
+  { model: GEMINI_FALLBACK_MODEL, useTools: false, useSchema: true },
+];
+
 export async function analyzeWithGemini(
   req: AnalyzeRequest,
 ): Promise<CivicAidAnalysis> {
@@ -311,30 +409,52 @@ export async function analyzeWithGemini(
     throw new Error('GEMINI_API_KEY is not configured on the server.');
   }
 
-  const ai = new GoogleGenAI({ apiKey });
+  const ai = new GoogleGenAI({ apiKey, apiVersion: 'v1beta' });
   const now = new Date().toISOString();
   const inputBlocks = buildInputBlocks(req, now);
+  let lastError = 'Gemini request failed.';
 
-  const interaction = await ai.interactions.create({
-    model: GEMINI_MODEL,
-    system_instruction: SYSTEM_INSTRUCTION,
-    input: inputBlocks,
-    tools: [{ type: 'google_search' }],
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: geminiResponseJsonSchema as Record<string, unknown>,
-    },
-    store: false,
-  });
+  for (const attempt of ATTEMPTS) {
+    try {
+      const interaction = await ai.interactions.create({
+        model: attempt.model,
+        system_instruction: attempt.useSchema
+          ? SYSTEM_INSTRUCTION
+          : JSON_FALLBACK_INSTRUCTION,
+        input: inputBlocks,
+        ...(attempt.useTools ? { tools: [{ type: 'google_search' }] } : {}),
+        ...(attempt.useSchema
+          ? {
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: geminiResponseJsonSchema as Record<string, unknown>,
+              },
+            }
+          : {}),
+      });
 
-  const rawText = interaction.output_text;
-  if (!rawText) {
-    throw new Error('Gemini returned an empty response.');
+      const rawText = interaction.output_text;
+      if (!rawText) {
+        throw new Error('Gemini returned an empty response.');
+      }
+      const grounding = extractGroundingMetadata(interaction);
+      return normalizeGeminiAnalysis(
+        rawText,
+        grounding,
+        now,
+        req,
+        attempt.model,
+      );
+    } catch (err) {
+      lastError = await extractSdkErrorDetails(err);
+      console.warn(
+        `[CivicAid Gemini unary attempt failed] model=${attempt.model} tools=${attempt.useTools} schema=${attempt.useSchema}: ${lastError}`,
+      );
+    }
   }
 
-  const grounding = extractGroundingMetadata(interaction);
-  return normalizeGeminiAnalysis(rawText, grounding, now, req);
+  throw new Error(lastError);
 }
 
 export async function analyzeWithGeminiStream(
@@ -346,7 +466,7 @@ export async function analyzeWithGeminiStream(
     throw new Error('GEMINI_API_KEY is not configured on the server.');
   }
 
-  const ai = new GoogleGenAI({ apiKey });
+  const ai = new GoogleGenAI({ apiKey, apiVersion: 'v1beta' });
   const now = new Date().toISOString();
   const inputBlocks = buildInputBlocks(req, now);
 
@@ -356,88 +476,112 @@ export async function analyzeWithGeminiStream(
     message: 'Sending input & media to Gemini 4 Hydrogen...',
   });
 
-  const stream = await ai.interactions.create({
-    model: GEMINI_MODEL,
-    system_instruction: SYSTEM_INSTRUCTION,
-    input: inputBlocks,
-    tools: [{ type: 'google_search' }],
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: geminiResponseJsonSchema as Record<string, unknown>,
-    },
-    store: false,
-    stream: true,
-  });
+  let lastError = 'Gemini stream failed.';
 
-  let rawText = '';
-  let completedInteraction: unknown = null;
-  const collectedQueries: string[] = [];
-  let movedToStructureStage = false;
+  for (const attempt of ATTEMPTS) {
+    try {
+      const stream = await ai.interactions.create({
+        model: attempt.model,
+        system_instruction: attempt.useSchema
+          ? SYSTEM_INSTRUCTION
+          : JSON_FALLBACK_INSTRUCTION,
+        input: inputBlocks,
+        ...(attempt.useTools ? { tools: [{ type: 'google_search' }] } : {}),
+        ...(attempt.useSchema
+          ? {
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: geminiResponseJsonSchema as Record<string, unknown>,
+              },
+            }
+          : {}),
+        stream: true,
+      });
 
-  for await (const event of stream as AsyncIterable<Record<string, unknown>>) {
-    const evType = event.event_type;
-    if (evType === 'step.start') {
-      const step = event.step as Record<string, unknown> | undefined;
-      if (step?.type === 'google_search_call') {
-        onProgress({
-          type: 'stage',
-          stepIndex: 1,
-          message: 'Checking live public information via Google Search...',
-        });
-      }
-    } else if (evType === 'step.delta') {
-      const delta = event.delta as Record<string, unknown> | undefined;
-      if (delta?.type === 'text' && typeof delta.text === 'string') {
-        if (!movedToStructureStage) {
-          movedToStructureStage = true;
-          onProgress({
-            type: 'stage',
-            stepIndex: 2,
-            message: 'Structuring facts, safety notices & action checklist...',
-          });
-        }
-        rawText += delta.text;
-      } else if (
-        delta?.type === 'thought_summary' &&
-        typeof delta.text === 'string'
-      ) {
-        onProgress({ type: 'thought', text: delta.text });
-      }
-    } else if (evType === 'step.stop') {
-      const step = event.step as Record<string, unknown> | undefined;
-      if (step?.type === 'google_search_call') {
-        const args = step.arguments as { queries?: unknown } | undefined;
-        if (Array.isArray(args?.queries)) {
-          for (const q of args.queries) {
-            if (typeof q === 'string' && q.trim()) {
-              collectedQueries.push(q.trim());
-              onProgress({ type: 'search_query', query: q.trim() });
+      let rawText = '';
+      let completedInteraction: unknown = null;
+      const collectedQueries: string[] = [];
+      let movedToStructureStage = false;
+
+      for await (const event of stream as AsyncIterable<Record<string, unknown>>) {
+        const evType = event.event_type;
+        if (evType === 'step.start') {
+          const step = event.step as Record<string, unknown> | undefined;
+          if (step?.type === 'google_search_call') {
+            onProgress({
+              type: 'stage',
+              stepIndex: 1,
+              message: 'Checking live public information via Google Search...',
+            });
+          }
+        } else if (evType === 'step.delta') {
+          const delta = event.delta as Record<string, unknown> | undefined;
+          if (delta?.type === 'text' && typeof delta.text === 'string') {
+            if (!movedToStructureStage) {
+              movedToStructureStage = true;
+              onProgress({
+                type: 'stage',
+                stepIndex: 2,
+                message: 'Structuring facts, safety notices & action checklist...',
+              });
+            }
+            rawText += delta.text;
+          } else if (
+            delta?.type === 'thought_summary' &&
+            typeof delta.text === 'string'
+          ) {
+            onProgress({ type: 'thought', text: delta.text });
+          }
+        } else if (evType === 'step.stop') {
+          const step = event.step as Record<string, unknown> | undefined;
+          if (step?.type === 'google_search_call') {
+            const args = step.arguments as { queries?: unknown } | undefined;
+            if (Array.isArray(args?.queries)) {
+              for (const q of args.queries) {
+                if (typeof q === 'string' && q.trim()) {
+                  collectedQueries.push(q.trim());
+                  onProgress({ type: 'search_query', query: q.trim() });
+                }
+              }
             }
           }
+        } else if (evType === 'interaction.completed') {
+          completedInteraction = event.interaction;
         }
       }
-    } else if (evType === 'interaction.completed') {
-      completedInteraction = event.interaction;
+
+      const finalOutputText =
+        (completedInteraction as { output_text?: string } | null)?.output_text ||
+        rawText;
+
+      if (!finalOutputText) {
+        throw new Error('Gemini stream ended without structured output.');
+      }
+
+      const grounding = extractGroundingMetadata(completedInteraction);
+      for (const q of collectedQueries) {
+        if (!grounding.queries.includes(q)) {
+          grounding.queries.push(q);
+        }
+      }
+
+      return normalizeGeminiAnalysis(
+        finalOutputText,
+        grounding,
+        now,
+        req,
+        attempt.model,
+      );
+    } catch (err) {
+      lastError = await extractSdkErrorDetails(err);
+      console.warn(
+        `[CivicAid Gemini stream attempt failed] model=${attempt.model} tools=${attempt.useTools} schema=${attempt.useSchema}: ${lastError}`,
+      );
     }
   }
 
-  const finalOutputText =
-    (completedInteraction as { output_text?: string } | null)?.output_text ||
-    rawText;
-
-  if (!finalOutputText) {
-    throw new Error('Gemini stream ended without structured output.');
-  }
-
-  const grounding = extractGroundingMetadata(completedInteraction);
-  for (const q of collectedQueries) {
-    if (!grounding.queries.includes(q)) {
-      grounding.queries.push(q);
-    }
-  }
-
-  return normalizeGeminiAnalysis(finalOutputText, grounding, now, req);
+  throw new Error(lastError);
 }
 
 export async function synthesizeSpeechWithGemini(
@@ -450,7 +594,7 @@ export async function synthesizeSpeechWithGemini(
 
   const ai = new GoogleGenAI({
     apiKey,
-    httpOptions: { apiVersion: 'v1beta' },
+    apiVersion: 'v1beta',
   });
 
   const cleanText = text.trim().slice(0, 3500);
