@@ -10,6 +10,7 @@ import { classifyDomainTrust } from './trustUtils.js';
 
 export const GEMINI_MODEL = 'gemini-4-hydrogen';
 export const GEMINI_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+export const GEMINI_FAST_LITE_MODEL = 'gemini-3.1-flash-lite';
 export const GEMINI_TTS_MODEL = 'gemini-3.8-flash-tts';
 
 export function getRuntimeEnv(name: string): string | undefined {
@@ -395,11 +396,16 @@ interface InteractionAttempt {
 
 const ATTEMPTS: InteractionAttempt[] = [
   { model: GEMINI_MODEL, useTools: true, useSchema: true },
-  { model: GEMINI_MODEL, useTools: true, useSchema: false },
-  { model: GEMINI_MODEL, useTools: false, useSchema: true },
+  { model: GEMINI_FALLBACK_MODEL, useTools: true, useSchema: true },
   { model: GEMINI_FALLBACK_MODEL, useTools: true, useSchema: false },
   { model: GEMINI_FALLBACK_MODEL, useTools: false, useSchema: true },
+  { model: GEMINI_FAST_LITE_MODEL, useTools: false, useSchema: true },
 ];
+
+const FAST_REQUEST_OPTIONS = {
+  timeout_ms: 18_000,
+  retry_codes: [] as string[],
+};
 
 export async function analyzeWithGemini(
   req: AnalyzeRequest,
@@ -416,23 +422,26 @@ export async function analyzeWithGemini(
 
   for (const attempt of ATTEMPTS) {
     try {
-      const interaction = await ai.interactions.create({
-        model: attempt.model,
-        system_instruction: attempt.useSchema
-          ? SYSTEM_INSTRUCTION
-          : JSON_FALLBACK_INSTRUCTION,
-        input: inputBlocks,
-        ...(attempt.useTools ? { tools: [{ type: 'google_search' }] } : {}),
-        ...(attempt.useSchema
-          ? {
-              response_format: {
-                type: 'text',
-                mime_type: 'application/json',
-                schema: geminiResponseJsonSchema as Record<string, unknown>,
-              },
-            }
-          : {}),
-      });
+      const interaction = await ai.interactions.create(
+        {
+          model: attempt.model,
+          system_instruction: attempt.useSchema
+            ? SYSTEM_INSTRUCTION
+            : JSON_FALLBACK_INSTRUCTION,
+          input: inputBlocks,
+          ...(attempt.useTools ? { tools: [{ type: 'google_search' }] } : {}),
+          ...(attempt.useSchema
+            ? {
+                response_format: {
+                  type: 'text',
+                  mime_type: 'application/json',
+                  schema: geminiResponseJsonSchema as Record<string, unknown>,
+                },
+              }
+            : {}),
+        },
+        FAST_REQUEST_OPTIONS as Record<string, unknown>,
+      );
 
       const rawText = interaction.output_text;
       if (!rawText) {
@@ -478,26 +487,37 @@ export async function analyzeWithGeminiStream(
 
   let lastError = 'Gemini stream failed.';
 
-  for (const attempt of ATTEMPTS) {
-    try {
-      const stream = await ai.interactions.create({
-        model: attempt.model,
-        system_instruction: attempt.useSchema
-          ? SYSTEM_INSTRUCTION
-          : JSON_FALLBACK_INSTRUCTION,
-        input: inputBlocks,
-        ...(attempt.useTools ? { tools: [{ type: 'google_search' }] } : {}),
-        ...(attempt.useSchema
-          ? {
-              response_format: {
-                type: 'text',
-                mime_type: 'application/json',
-                schema: geminiResponseJsonSchema as Record<string, unknown>,
-              },
-            }
-          : {}),
-        stream: true,
+  for (let idx = 0; idx < ATTEMPTS.length; idx += 1) {
+    const attempt = ATTEMPTS[idx];
+    if (idx > 0) {
+      onProgress({
+        type: 'stage',
+        stepIndex: 0,
+        message: `Primary model busy; trying ${attempt.model}${attempt.useTools ? ' with Google Search' : ''}...`,
       });
+    }
+    try {
+      const stream = await ai.interactions.create(
+        {
+          model: attempt.model,
+          system_instruction: attempt.useSchema
+            ? SYSTEM_INSTRUCTION
+            : JSON_FALLBACK_INSTRUCTION,
+          input: inputBlocks,
+          ...(attempt.useTools ? { tools: [{ type: 'google_search' }] } : {}),
+          ...(attempt.useSchema
+            ? {
+                response_format: {
+                  type: 'text',
+                  mime_type: 'application/json',
+                  schema: geminiResponseJsonSchema as Record<string, unknown>,
+                },
+              }
+            : {}),
+          stream: true,
+        },
+        FAST_REQUEST_OPTIONS as Record<string, unknown>,
+      );
 
       let rawText = '';
       let completedInteraction: unknown = null;
