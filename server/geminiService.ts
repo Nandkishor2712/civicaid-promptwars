@@ -11,9 +11,22 @@ import { classifyDomainTrust } from './trustUtils.js';
 export const GEMINI_MODEL = 'gemini-4-hydrogen';
 export const GEMINI_TTS_MODEL = 'gemini-3.8-flash-tts';
 
+export function getRuntimeEnv(name: string): string | undefined {
+  const netlifyGlobal = (
+    globalThis as {
+      Netlify?: { env?: { get(key: string): string | undefined } };
+    }
+  ).Netlify;
+  const netlifyVal = netlifyGlobal?.env?.get(name);
+  if (netlifyVal && netlifyVal.trim().length > 0) {
+    return netlifyVal.trim();
+  }
+  const nodeVal = process.env[name];
+  return nodeVal && nodeVal.trim().length > 0 ? nodeVal.trim() : undefined;
+}
+
 export function getGeminiApiKey(): string | undefined {
-  const key = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
-  return key && key.trim().length > 0 ? key.trim() : undefined;
+  return getRuntimeEnv('GEMINI_API_KEY') || getRuntimeEnv('GOOGLE_API_KEY');
 }
 
 const LANGUAGE_MAP: Record<TargetLanguage, string> = {
