@@ -1,0 +1,64 @@
+@import "tailwindcss";
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+  }
+
+  :focus-visible {
+    outline: 3px solid #0284c7;
+    outline-offset: 2px;
+  }
+}
+
+/* Accessibility: Large Text Mode */
+.civicaid-large-text {
+  font-size: 18px;
+}
+
+.civicaid-large-text textarea,
+.civicaid-large-text input,
+.civicaid-large-text select,
+.civicaid-large-text p,
+.civicaid-large-text li {
+  font-size: 1.05rem;
+  line-height: 1.65;
+}
+
+/* Accessibility: High Contrast Mode */
+.civicaid-high-contrast {
+  background-color: #ffffff !important;
+  color: #000000 !important;
+}
+
+.civicaid-high-contrast header,
+.civicaid-high-contrast section,
+.civicaid-high-contrast article,
+.civicaid-high-contrast .bg-white,
+.civicaid-high-contrast .bg-slate-50 {
+  border-color: #0f172a !important;
+}
+
+.civicaid-high-contrast .text-slate-600,
+.civicaid-high-contrast .text-slate-500,
+.civicaid-high-contrast .text-slate-700 {
+  color: #0f172a !important;
+}
+
+/* Print / Save 1-Page Brief Layout */
+@media print {
+  .no-print {
+    display: none !important;
+  }
+
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+
+  article,
+  section {
+    break-inside: avoid;
+    box-shadow: none !important;
+  }
+}
